@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -7,17 +8,22 @@ if TYPE_CHECKING:
     from typing import Annotated
 
     from .typing_utils import ValueRange
+    from .vpdqpy.vpdqpy import VideoHashStats
 
 from .vpdqpy.vpdqpy import Vpdq, VpdqHash
 
 
-def compute_phash(video: Path | str | bytes, num_threads: int = 0) -> VpdqHash:
+def compute_phash(
+    video: Path | str | bytes,
+    num_threads: int = 0,
+    diagnostics_callback: Callable[[VideoHashStats], None] | None = None,
+) -> VpdqHash:
     """
     Calculate the perceptual hash of a video.
 
     Returns the perceptual hash of the video.
     """
-    phash = Vpdq.computeHash(video, num_threads)
+    phash = Vpdq.computeHash(video, num_threads, diagnostics_callback=diagnostics_callback)
     return phash
 
 

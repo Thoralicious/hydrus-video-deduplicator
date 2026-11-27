@@ -165,6 +165,14 @@ public:
         return m_hasher.finish();
     }
 
+    py::tuple finish_with_stats()
+    {
+        auto hash = m_hasher.finish();
+        const auto quality_histogram = m_hasher.quality_histogram();
+        const std::vector<std::uint64_t> quality_counts{ quality_histogram.begin(), quality_histogram.end() };
+        return py::make_tuple(hash, quality_counts, VpdqHasher<StringVideoFrame>::minimum_quality);
+    }
+
     VideoHasher() = delete;
 
 private:
@@ -252,6 +260,7 @@ PYBIND11_MODULE(_native, m)
         .def(py::init<float, std::uint32_t, std::uint32_t>())
         .def(py::init<float, std::uint32_t, std::uint32_t, int>())
         .def("finish", &VideoHasher::finish)
+        .def("finish_with_stats", &VideoHasher::finish_with_stats)
         .def("hash_frame", &VideoHasher::hash_frame);
 
     py::class_<facebook::vpdq::hashing::vpdqFeature>(m, "vpdqFeature")

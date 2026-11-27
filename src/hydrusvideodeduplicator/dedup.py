@@ -224,10 +224,56 @@ class FileHasher:
             raise HydrusApiException(exc, transport_failure=transport_failure) from exc
         return content
 
-    def _phash_file(self, file: bytes | Path) -> bytes:
+    def _record_video_hash_stats(self, file_hash, source, stats) -> None:
+        if self.diagnostics is None:
+            return
+        if (
+            stats.decode_completed
+            and not stats.decoder_invalid_data_errors
+            and stats.unique_retained_frame_hashes
+            and not stats.stream_rate_mismatch
+        ):
+            return
+
+        self.diagnostics.emit(
+            "video_hash_frame_stats",
+            file_hash=file_hash,
+            source=source,
+            input_read_completed=stats.input_read_completed,
+            decode_completed=stats.decode_completed,
+            stream_average_rate=stats.stream_average_rate,
+            stream_base_rate=stats.stream_base_rate,
+            stream_guessed_rate=stats.stream_guessed_rate,
+            stream_time_base=stats.stream_time_base,
+            stream_rate_mismatch=stats.stream_rate_mismatch,
+            sampling_interval_seconds=stats.sampling_interval_seconds,
+            decoded_frames=stats.decoded_frames,
+            sampled_frames=stats.sampled_frames,
+            decoder_invalid_data_errors=stats.decoder_invalid_data_errors,
+            frames_without_timestamps=stats.frames_without_timestamps,
+            timestamp_regressions=stats.timestamp_regressions,
+            frame_index_fallback_samples=stats.frame_index_fallback_samples,
+            sampled_frame_indices=stats.sampled_frame_indices,
+            sampled_frame_timestamps_seconds=stats.sampled_frame_timestamps_seconds,
+            sampled_frame_preview_truncated=stats.sampled_frame_preview_truncated,
+            native_frames_hashed=stats.native_frames_hashed,
+            quality_threshold=stats.quality_threshold,
+            quality_rejected_frames=stats.quality_rejected_frames,
+            quality_accepted_frames=stats.quality_accepted_frames,
+            unique_retained_frame_hashes=stats.unique_retained_frame_hashes,
+            quality_histogram=stats.quality_histogram,
+        )
+
+    def _phash_file(self, file: bytes | Path, source="unknown", file_hash=None) -> bytes:
         try:
+            diagnostics_callback = None
+            if self.diagnostics is not None and self.diagnostics.trace_enabled:
+                def record_stats(stats):
+                    self._record_video_hash_stats(file_hash=file_hash, source=source, stats=stats)
+
+                diagnostics_callback = record_stats
             with self.diagnostics.operation("decode_and_perceptual_hash") if self.diagnostics else nullcontext():
-                phash = compute_phash(file, self.num_threads)
+                phash = compute_phash(file, self.num_threads, diagnostics_callback=diagnostics_callback)
             phash_bytes: bytes = phash.bytes
         except OSError as exc:
             if isinstance(file, Path):
@@ -280,7 +326,9 @@ class FileHasher:
             return self.fetch_and_phash_file(file_hash)
         content, local = prepared
         try:
-            phash = self._phash_file(content)
+            phash = self._phash_file(
+                content, source="local_path" if local else "hydrus_http", file_hash=file_hash
+            )
         except FailedPerceptualHashException as exc:
             return FailedPerceptuallyHashedFile(file_hash, exc)
         if self.diagnostics:
@@ -297,7 +345,7 @@ class FileHasher:
         local_path = self._local_file_path(file_hash)
         if local_path is not None:
             try:
-                phash = self._phash_file(local_path)
+                phash = self._phash_file(local_path, source="local_path", file_hash=file_hash)
             except OSError:
                 self._record_local_path_failure()
                 if self.diagnostics:
@@ -325,7 +373,7 @@ class FileHasher:
             return FailedPerceptuallyHashedFile(file_hash, exc)
 
         try:
-            phash = self._phash_file(file)
+            phash = self._phash_file(file, source="hydrus_http", file_hash=file_hash)
         except FailedPerceptualHashException as exc:
             return FailedPerceptuallyHashedFile(file_hash, exc)
 

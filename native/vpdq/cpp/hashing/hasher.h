@@ -6,6 +6,7 @@
 #define HASHER_H
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
@@ -67,6 +68,10 @@ struct VideoMetadata {
 template <typename TFrame>
 class VpdqHasher {
  public:
+  static constexpr int minimum_quality = 50;
+  static constexpr std::size_t quality_score_count = 101;
+  using QualityHistogram = std::array<uint64_t, quality_score_count>;
+
   /** @brief Construct hasher to hash frames and return a full Vpdq hash.
    *
    *  @param thread_count Number of threads to be used for hashing. 0 is use
@@ -98,6 +103,15 @@ class VpdqHasher {
    * @note Not thread safe.
    **/
   VpdqHash finish();
+
+  /** @brief Return counts of hashed frames by PDQ quality score (0..100).
+   *
+   * @note Call after finish() so all hashing workers have stopped.
+   **/
+  QualityHistogram quality_histogram() {
+    std::lock_guard<std::mutex> lock(m_result_mutex);
+    return m_quality_histogram;
+  }
 
   VpdqHasher() = delete;
   VpdqHasher(VpdqHasher const&) = delete;
@@ -151,6 +165,9 @@ class VpdqHasher {
   /** @brief PDQ hashes from the frame queue.
    **/
   std::vector<vpdqFeature> m_result;
+
+  /** @brief Number of hashed frames at each quality score (0..100). */
+  QualityHistogram m_quality_histogram{};
 
   /** @brief Hashes frames from the queue and inserts the PDQ hash into the
    *         result.
@@ -333,9 +350,11 @@ VpdqHash VpdqHasher<TFrame>::finish() {
 template <typename TFrame>
 void VpdqHasher<TFrame>::hasher(TFrame& frame) {
   auto hashedFrame = hashFrame(frame, m_video_metadata);
-  static constexpr int min_quality = 50;
-  if (hashedFrame.quality >= min_quality) {
-    std::lock_guard<std::mutex> lock(m_result_mutex);
+  std::lock_guard<std::mutex> lock(m_result_mutex);
+  if (hashedFrame.quality >= 0 && hashedFrame.quality <= 100) {
+    ++m_quality_histogram[static_cast<std::size_t>(hashedFrame.quality)];
+  }
+  if (hashedFrame.quality >= minimum_quality) {
     m_result.push_back(std::move(hashedFrame));
   }
 }
