@@ -31,6 +31,7 @@ class ExactFrameIndex {
     std::vector<std::uint64_t> ids_;
     std::unordered_set<std::uint64_t> used_ids_;
     std::vector<std::uint32_t> seen_frames_,seen_owners_,counts_;
+    std::uint32_t stamp_cursor_=0;
     struct Scratch {
         std::vector<std::uint32_t> frames,owners,counts;
     };
@@ -111,6 +112,19 @@ public:
         if (workers<1 || workers>256) throw std::invalid_argument("workers must be 1..256");
         std::uint64_t count=query.size()/32;
         if (count>=std::numeric_limits<std::uint32_t>::max()) throw std::length_error("query too large");
+        constexpr auto max_stamp=std::numeric_limits<std::uint32_t>::max();
+        if (count>max_stamp-stamp_cursor_) {
+            // Clear every allocated worker's stamps before reusing tag values.
+            std::fill(seen_frames_.begin(),seen_frames_.end(),0);
+            std::fill(seen_owners_.begin(),seen_owners_.end(),0);
+            for (auto& scratch:worker_scratch_) {
+                std::fill(scratch.frames.begin(),scratch.frames.end(),0);
+                std::fill(scratch.owners.begin(),scratch.owners.end(),0);
+            }
+            stamp_cursor_=0;
+        }
+        const auto stamp_base=stamp_cursor_;
+        stamp_cursor_+=static_cast<std::uint32_t>(count);
         cancelled_.store(false);total_.store(count);done_.store(0);checks_.store(0);visits_.store(0);active_.store(true);
         struct Guard { std::atomic<bool>& flag;~Guard(){flag.store(false);} } guard{active_};
         // One shared immutable index; each worker owns its deduplication stamps and counts.
@@ -130,12 +144,9 @@ public:
         // Allocate before launching threads so allocation failure cannot leave live threads.
         for (std::size_t i=0;i<actual;++i) {
             auto& scratch=worker_scratch_[i];
-            if (i==0) {
-                std::fill(seen_frames_.begin(),seen_frames_.end(),0);
-                std::fill(seen_owners_.begin(),seen_owners_.end(),0);
-            } else {
-                scratch.frames.assign(frames_.size(),0);
-                scratch.owners.assign(ids_.size(),0);
+            if (i!=0) {
+                if (scratch.frames.size()!=frames_.size()) scratch.frames.assign(frames_.size(),0);
+                if (scratch.owners.size()!=ids_.size()) scratch.owners.assign(ids_.size(),0);
             }
             scratch.counts.assign(ids_.size(),0);
         }
@@ -156,7 +167,8 @@ public:
                     if (first>=count || cancelled_.load()) break;
                     const auto last=std::min<std::uint64_t>(first+16,count);
                     for (auto qi=first;qi<last;++qi) {
-                        const auto stamp=qi+1;const char* hash=query.data()+static_cast<std::size_t>(qi)*32;
+                        const auto stamp=static_cast<std::uint32_t>(stamp_base+qi+1);
+                        const char* hash=query.data()+static_cast<std::size_t>(qi)*32;
                         std::uint64_t local_checks=0,local_visits=0;
                         for (std::size_t part=0;part<16;++part) {
                             auto value=block(hash,part);
