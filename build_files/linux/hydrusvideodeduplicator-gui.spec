@@ -10,7 +10,7 @@ a = Analysis(
     pathex=[],
     # Editable/source checkouts can keep the extension outside the source package.
     binaries=[(_native.__file__, "hydrusvideodeduplicator")],
-    datas=collect_data_files("hydrusvideodeduplicator", includes=["_licenses/*"]),
+    datas=collect_data_files("hydrusvideodeduplicator", includes=["_licenses/*", "pdq_downscale.ptx"]),
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

@@ -22,6 +22,9 @@ log.setLevel(logging.CRITICAL)
 
 # The dimensions of the image after downscaling for pdq
 DOWNSCALE_DIMENSIONS = 512
+CUDA_HASH_BATCH_SIZE = 16
+CUDA_QUALITY_THRESHOLD = 50
+CUDA_KERNEL_PATH = Path(vpdq.__file__).resolve().with_name("pdq_downscale.ptx")
 
 VpdqHash: TypeAlias = vpdq.VpdqHash
 
@@ -199,8 +202,12 @@ class Vpdq:
         video_file: Path | str | bytes,
         num_threads: int = 0,
         diagnostics_callback: Callable[[VideoHashStats], None] | None = None,
+        use_gpu: bool | None = None,
     ) -> VpdqHash:
-        """Perceptually hash a video and optionally report frame diagnostics."""
+        """Hash a video, using available CUDA hardware automatically.
+
+        Set use_gpu=False to force CPU hashing or use_gpu=True to require CUDA.
+        """
         stats = VideoHashStats() if diagnostics_callback is not None else None
         try:
             video = Vpdq.get_video_bytes(video_file)
@@ -209,10 +216,56 @@ class Vpdq:
             if video is None:
                 raise ValueError
 
-            cpu_hasher = vpdq.VideoHasher(1, DOWNSCALE_DIMENSIONS, DOWNSCALE_DIMENSIONS, num_threads)
-            for frame in Vpdq.frame_extract_pyav(video, stats):
-                cpu_hasher.hash_frame(bytes(frame.planes[0]))
+            if use_gpu is not False:
+                vpdq.cuda_hashing_warmup_async(str(CUDA_KERNEL_PATH))
+            if use_gpu is True and not vpdq.cuda_hashing_available(str(CUDA_KERNEL_PATH)):
+                error = vpdq.cuda_hashing_error(str(CUDA_KERNEL_PATH))
+                detail = f": {error}" if error else ""
+                raise RuntimeError(f"GPU perceptual hashing is unavailable{detail}")
 
+            gpu_mode = use_gpu
+            if gpu_mode is None:
+                gpu_mode = vpdq.cuda_hashing_ready()
+            cpu_hasher = None
+            if gpu_mode is False:
+                cpu_hasher = vpdq.VideoHasher(1, DOWNSCALE_DIMENSIONS, DOWNSCALE_DIMENSIONS, num_threads)
+
+            pending_frames: list[bytes] = []
+            gpu_hashes: list[tuple[bytes, int]] = []
+            for frame in Vpdq.frame_extract_pyav(video, stats):
+                frame_bytes = bytes(frame.planes[0])
+                if gpu_mode:
+                    pending_frames.append(frame_bytes)
+                    if len(pending_frames) == CUDA_HASH_BATCH_SIZE:
+                        gpu_hashes.extend(vpdq.hash_frames_cuda(pending_frames, str(CUDA_KERNEL_PATH)))
+                        pending_frames.clear()
+                else:
+                    assert cpu_hasher is not None
+                    cpu_hasher.hash_frame(frame_bytes)
+
+            if gpu_mode:
+                if pending_frames:
+                    gpu_hashes.extend(vpdq.hash_frames_cuda(pending_frames, str(CUDA_KERNEL_PATH)))
+                quality_counts = [0] * 101
+                packed_hashes = bytearray()
+                seen_hashes: set[bytes] = set()
+                for frame_hash, quality in gpu_hashes:
+                    if 0 <= quality <= 100:
+                        quality_counts[quality] += 1
+                    if quality >= CUDA_QUALITY_THRESHOLD and frame_hash not in seen_hashes:
+                        seen_hashes.add(frame_hash)
+                        packed_hashes.extend(frame_hash)
+                phash = vpdq.VpdqHash.from_bytes(bytes(packed_hashes))
+                if stats is not None:
+                    stats.native_frames_hashed = len(gpu_hashes)
+                    stats.quality_threshold = CUDA_QUALITY_THRESHOLD
+                    stats.quality_rejected_frames = sum(quality_counts[:CUDA_QUALITY_THRESHOLD])
+                    stats.quality_accepted_frames = sum(quality_counts[CUDA_QUALITY_THRESHOLD:])
+                    stats.unique_retained_frame_hashes = len(phash.bytes) // vpdq.VpdqHash.bytesPerPdqHash
+                    stats.quality_histogram = [(score, count) for score, count in enumerate(quality_counts) if count]
+                return phash
+
+            assert cpu_hasher is not None
             if diagnostics_callback is None:
                 return cpu_hasher.finish()
             phash, quality_counts, quality_threshold = cpu_hasher.finish_with_stats()

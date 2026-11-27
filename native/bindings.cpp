@@ -2,6 +2,7 @@
 #include <pybind11/stl.h>
 
 #include "exact_frame_index.h"
+#include "cuda_downscale.h"
 
 #include <pdq/cpp/common/pdqhashtypes.h>
 #include <pdq/cpp/hashing/bufferhasher.h>
@@ -9,6 +10,7 @@
 #include <vpdq/cpp/hashing/vpdqHashType.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -318,4 +320,70 @@ PYBIND11_MODULE(_native, m)
     m.def("hammingDistanceStrings", &facebook::pdq::hashing::hammingDistanceStrings,
           "Calculate the hamming distance between two PDQ hashes.");
     m.def("hash_frame", &hash_frame, "hash a frame");
+    m.def("cuda_hashing_available", [](const std::string& ptx_path) {
+        bool available{};
+        {
+            py::gil_scoped_release release;
+            available = hvd_native::cuda_hashing_available(ptx_path);
+        }
+        return available;
+    });
+    m.def("cuda_hashing_warmup_async", &hvd_native::cuda_hashing_warmup_async);
+    m.def("cuda_hashing_ready", &hvd_native::cuda_hashing_ready);
+    m.def("cuda_hashing_error", [](const std::string& ptx_path) {
+        std::string error;
+        {
+            py::gil_scoped_release release;
+            error = hvd_native::cuda_hashing_error(ptx_path);
+        }
+        return error;
+    });
+    m.def("hash_frames_cuda", [](const std::vector<py::bytes>& images, const std::string& ptx_path) {
+        constexpr std::size_t rgb_bytes_per_frame = 512U * 512U * 3U;
+        std::string packed_rgb;
+        packed_rgb.reserve(images.size() * rgb_bytes_per_frame);
+        for (const auto& image : images) {
+            char* image_data = nullptr;
+            Py_ssize_t image_size = 0;
+            if (PyBytes_AsStringAndSize(image.ptr(), &image_data, &image_size) < 0) {
+                throw py::error_already_set();
+            }
+            if (static_cast<std::size_t>(image_size) != rgb_bytes_per_frame) {
+                throw py::value_error("CUDA frame buffer length does not match 512 * 512 * 3");
+            }
+            packed_rgb.append(image_data, static_cast<std::size_t>(image_size));
+        }
+
+        std::vector<std::pair<std::string, int>> hashes;
+        {
+            py::gil_scoped_release release;
+            auto downscaled = hvd_native::cuda_downscale_frames(
+                reinterpret_cast<const unsigned char*>(packed_rgb.data()), images.size(), ptx_path);
+            constexpr std::size_t pixels_per_frame = 64U * 64U;
+            hashes.reserve(images.size());
+            for (std::size_t i = 0; i < images.size(); ++i) {
+                std::array<float, pixels_per_frame> scratch{};
+                std::array<float, pixels_per_frame> image64{};
+                std::array<float, 16U * 64U> image16x64{};
+                std::array<float, 16U * 16U> image16{};
+                facebook::pdq::hashing::Hash256 hash{};
+                int quality{};
+                facebook::pdq::hashing::pdqHash256FromFloatLuma(
+                    const_cast<float*>(downscaled.data() + i * pixels_per_frame),
+                    scratch.data(), 64, 64,
+                    reinterpret_cast<float (*)[64]>(image64.data()),
+                    reinterpret_cast<float (*)[64]>(image16x64.data()),
+                    reinterpret_cast<float (*)[16]>(image16.data()),
+                    hash, quality);
+                hashes.emplace_back(
+                    std::string(reinterpret_cast<const char*>(hash.w), sizeof(hash.w)), quality);
+            }
+        }
+
+        py::list results;
+        for (const auto& [hash, quality] : hashes) {
+            results.append(py::make_tuple(py::bytes(hash), quality));
+        }
+        return results;
+    }, py::arg("images"), py::arg("ptx_path"));
 }

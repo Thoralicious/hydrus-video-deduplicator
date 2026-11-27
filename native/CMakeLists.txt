@@ -11,9 +11,10 @@ find_package(Threads REQUIRED)
 
 add_subdirectory(pdq)
 add_subdirectory(vpdq)
-pybind11_add_module(_native MODULE bindings.cpp)
-target_link_libraries(_native PRIVATE pdqlib vpdqlib Threads::Threads)
+pybind11_add_module(_native MODULE bindings.cpp cuda_downscale.cpp)
+target_link_libraries(_native PRIVATE pdqlib vpdqlib Threads::Threads ${CMAKE_DL_LIBS})
 install(TARGETS _native DESTINATION hydrusvideodeduplicator)
+install(FILES cuda/pdq_downscale.ptx DESTINATION hydrusvideodeduplicator)
 
 install(FILES LICENSE-hvdaccelerators.txt DESTINATION hydrusvideodeduplicator/_licenses)
 install(FILES pdq/LICENSE.txt DESTINATION hydrusvideodeduplicator/_licenses RENAME PDQ.txt)

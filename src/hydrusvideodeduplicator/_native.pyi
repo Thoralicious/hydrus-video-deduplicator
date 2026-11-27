@@ -12,6 +12,11 @@ __all__: list[str] = [
     "VpdqHash",
     "hammingDistanceStrings",
     "hamming_distance",
+    "cuda_hashing_available",
+    "cuda_hashing_error",
+    "cuda_hashing_warmup_async",
+    "cuda_hashing_ready",
+    "hash_frames_cuda",
     "hash_frame",
     "matchHash",
     "matchHashBytes",
@@ -113,3 +118,9 @@ class ExactFrameIndex:
     def release_search_scratch(self) -> None: ...
 
 __source_commit__: str
+
+def cuda_hashing_available(ptx_path: str) -> bool: ...
+def cuda_hashing_error(ptx_path: str) -> str: ...
+def cuda_hashing_warmup_async(ptx_path: str) -> None: ...
+def cuda_hashing_ready() -> bool: ...
+def hash_frames_cuda(images: list[bytes], ptx_path: str) -> list[tuple[bytes, int]]: ...
