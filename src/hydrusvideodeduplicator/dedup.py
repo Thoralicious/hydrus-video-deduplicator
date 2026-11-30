@@ -228,7 +228,9 @@ class FileHasher:
         if self.diagnostics is None:
             return
         if (
-            stats.decode_completed
+            stats.decode_backend == "software"
+            and stats.nvdec_fallback_reason is None
+            and stats.decode_completed
             and not stats.decoder_invalid_data_errors
             and stats.unique_retained_frame_hashes
             and not stats.stream_rate_mismatch
@@ -241,6 +243,8 @@ class FileHasher:
             source=source,
             input_read_completed=stats.input_read_completed,
             decode_completed=stats.decode_completed,
+            decode_backend=stats.decode_backend,
+            nvdec_fallback_reason=stats.nvdec_fallback_reason,
             stream_average_rate=stats.stream_average_rate,
             stream_base_rate=stats.stream_base_rate,
             stream_guessed_rate=stats.stream_guessed_rate,

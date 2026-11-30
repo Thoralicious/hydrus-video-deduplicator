@@ -3,7 +3,10 @@ from __future__ import annotations
 import io
 import logging
 import math
+import os
+import re
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -12,8 +15,10 @@ import av
 from hydrusvideodeduplicator import _native as vpdq
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Generator
     from typing import Annotated, TypeAlias
+
+    from av.codec.hwaccel import HWAccel
 
     from .typing_utils import ValueRange
 
@@ -25,6 +30,7 @@ DOWNSCALE_DIMENSIONS = 512
 CUDA_HASH_BATCH_SIZE = 16
 CUDA_QUALITY_THRESHOLD = 50
 CUDA_KERNEL_PATH = Path(vpdq.__file__).resolve().with_name("pdq_downscale.ptx")
+NVDEC_MIN_PYAV = (18, 1, 1)
 
 VpdqHash: TypeAlias = vpdq.VpdqHash
 
@@ -54,6 +60,12 @@ class VideoHashStats:
     quality_accepted_frames: int = 0
     unique_retained_frame_hashes: int = 0
     quality_histogram: list[tuple[int, int]] = field(default_factory=list)
+    decode_backend: str = "software"
+    nvdec_fallback_reason: str | None = None
+
+
+class _NvdecError(RuntimeError):
+    """NVDEC could not decode the video through the existing sampling path."""
 
 
 class Vpdq:
@@ -87,9 +99,12 @@ class Vpdq:
         return vpdq.matchHash(query_features, target_features, int(distance_tolerance))
 
     @staticmethod
-    def frame_extract_pyav(video_bytes: bytes, stats: VideoHashStats | None = None) -> Iterator[av.VideoFrame]:
+    def frame_extract_pyav(
+        video_bytes: bytes, stats: VideoHashStats | None = None, *, hwaccel: HWAccel | None = None
+    ) -> Generator[av.VideoFrame, None, None]:
         """Extract frames from video"""
-        with av.open(io.BytesIO(video_bytes)) as container:
+        hardware_options = {"hwaccel": hwaccel} if hwaccel is not None else {}
+        with av.open(io.BytesIO(video_bytes), **hardware_options) as container:
             # Check for video in video container
             video_streams = container.streams.video
             if video_streams is None or len(video_streams) < 1:
@@ -146,6 +161,8 @@ class Vpdq:
             while True:
                 try:
                     frame = next(frame_generator)
+                    if hwaccel is not None and (frame.format.name != "cuda" or frame.is_corrupt):
+                        raise _NvdecError("NVDEC returned a software or corrupt frame")
                     if stats is not None:
                         stats.decoded_frames += 1
                     frame_timestamp = None
@@ -188,14 +205,86 @@ class Vpdq:
                         yield sampled_frame
                     frame_index += 1
                 except StopIteration:
+                    if hwaccel is not None and frame_index == 0:
+                        raise _NvdecError("NVDEC produced no frames")
                     if stats is not None:
                         stats.decode_completed = True
                     break
                 except av.error.InvalidDataError as exc:
+                    if hwaccel is not None:
+                        raise
                     if stats is not None:
                         stats.decoder_invalid_data_errors += 1
                     log.error(f"Skipping bad frame at index {frame_index}: {exc}")
                     frame_index += 1
+
+    @staticmethod
+    def _frame_extract_nvdec(video: bytes, stats: VideoHashStats | None) -> Generator[av.VideoFrame, None, None]:
+        # Older releases lose frame properties such as chroma location when downloading CUDA frames.
+        version = re.match(r"(\d+)\.(\d+)\.(\d+)", av.__version__)
+        if version is None or tuple(map(int, version.groups())) < NVDEC_MIN_PYAV:
+            raise _NvdecError("NVDEC requires PyAV 18.1.1 or newer to preserve frame metadata during download")
+
+        try:
+            from av.codec.hwaccel import HWAccel
+
+            # Download only selected frames when PyAV reformats them to RGB24.
+            hwaccel = HWAccel("cuda", allow_software_fallback=False, is_hw_owned=True)
+        except (ImportError, TypeError) as exc:
+            raise _NvdecError("This PyAV build does not support device-owned CUDA frames") from exc
+
+        try:
+            yield from Vpdq.frame_extract_pyav(video, stats, hwaccel=hwaccel)
+        except _NvdecError:
+            raise
+        except (av.error.FFmpegError, RuntimeError) as exc:
+            raise _NvdecError(f"NVDEC decode failed: {exc}") from exc
+
+    @staticmethod
+    def _hash_sampled_frames(
+        frames: Generator[av.VideoFrame, None, None], num_threads: int, stats: VideoHashStats | None, gpu_mode: bool
+    ) -> VpdqHash:
+        cpu_hasher = None if gpu_mode else vpdq.VideoHasher(1, DOWNSCALE_DIMENSIONS, DOWNSCALE_DIMENSIONS, num_threads)
+        pending_frames: list[bytes] = []
+        gpu_hashes: list[tuple[bytes, int]] = []
+        with closing(frames):
+            for frame in frames:
+                frame_bytes = bytes(frame.planes[0])
+                if cpu_hasher is not None:
+                    cpu_hasher.hash_frame(frame_bytes)
+                else:
+                    pending_frames.append(frame_bytes)
+                    if len(pending_frames) == CUDA_HASH_BATCH_SIZE:
+                        gpu_hashes.extend(vpdq.hash_frames_cuda(pending_frames, str(CUDA_KERNEL_PATH)))
+                        pending_frames.clear()
+
+        if cpu_hasher is None:
+            if pending_frames:
+                gpu_hashes.extend(vpdq.hash_frames_cuda(pending_frames, str(CUDA_KERNEL_PATH)))
+            quality_counts = [0] * 101
+            quality_threshold = CUDA_QUALITY_THRESHOLD
+            packed_hashes = bytearray()
+            seen_hashes: set[bytes] = set()
+            for frame_hash, quality in gpu_hashes:
+                if 0 <= quality <= 100:
+                    quality_counts[quality] += 1
+                if quality >= quality_threshold and frame_hash not in seen_hashes:
+                    seen_hashes.add(frame_hash)
+                    packed_hashes.extend(frame_hash)
+            phash = vpdq.VpdqHash.from_bytes(bytes(packed_hashes))
+        elif stats is None:
+            return cpu_hasher.finish()
+        else:
+            phash, quality_counts, quality_threshold = cpu_hasher.finish_with_stats()
+
+        if stats is not None:
+            stats.native_frames_hashed = len(gpu_hashes) if gpu_mode else sum(quality_counts)
+            stats.quality_threshold = quality_threshold
+            stats.quality_rejected_frames = sum(quality_counts[:quality_threshold])
+            stats.quality_accepted_frames = sum(quality_counts[quality_threshold:])
+            stats.unique_retained_frame_hashes = len(phash.bytes) // vpdq.VpdqHash.bytesPerPdqHash
+            stats.quality_histogram = [(score, count) for score, count in enumerate(quality_counts) if count]
+        return phash
 
     @staticmethod
     def computeHash(
@@ -203,10 +292,15 @@ class Vpdq:
         num_threads: int = 0,
         diagnostics_callback: Callable[[VideoHashStats], None] | None = None,
         use_gpu: bool | None = None,
+        *,
+        use_nvdec: bool | None = None,
     ) -> VpdqHash:
         """Hash a video, using available CUDA hardware automatically.
 
         Set use_gpu=False to force CPU hashing or use_gpu=True to require CUDA.
+        Set use_nvdec=True to require NVDEC or use_nvdec=False to use software decode.
+        HVD_NVDEC=1 enables NVDEC with software fallback when use_nvdec is unset
+        and CPU hashing has not been explicitly forced.
         """
         stats = VideoHashStats() if diagnostics_callback is not None else None
         try:
@@ -226,58 +320,22 @@ class Vpdq:
             gpu_mode = use_gpu
             if gpu_mode is None:
                 gpu_mode = vpdq.cuda_hashing_ready()
-            cpu_hasher = None
-            if gpu_mode is False:
-                cpu_hasher = vpdq.VideoHasher(1, DOWNSCALE_DIMENSIONS, DOWNSCALE_DIMENSIONS, num_threads)
 
-            pending_frames: list[bytes] = []
-            gpu_hashes: list[tuple[bytes, int]] = []
-            for frame in Vpdq.frame_extract_pyav(video, stats):
-                frame_bytes = bytes(frame.planes[0])
-                if gpu_mode:
-                    pending_frames.append(frame_bytes)
-                    if len(pending_frames) == CUDA_HASH_BATCH_SIZE:
-                        gpu_hashes.extend(vpdq.hash_frames_cuda(pending_frames, str(CUDA_KERNEL_PATH)))
-                        pending_frames.clear()
-                else:
-                    assert cpu_hasher is not None
-                    cpu_hasher.hash_frame(frame_bytes)
-
-            if gpu_mode:
-                if pending_frames:
-                    gpu_hashes.extend(vpdq.hash_frames_cuda(pending_frames, str(CUDA_KERNEL_PATH)))
-                quality_counts = [0] * 101
-                packed_hashes = bytearray()
-                seen_hashes: set[bytes] = set()
-                for frame_hash, quality in gpu_hashes:
-                    if 0 <= quality <= 100:
-                        quality_counts[quality] += 1
-                    if quality >= CUDA_QUALITY_THRESHOLD and frame_hash not in seen_hashes:
-                        seen_hashes.add(frame_hash)
-                        packed_hashes.extend(frame_hash)
-                phash = vpdq.VpdqHash.from_bytes(bytes(packed_hashes))
+            nvdec_opt_in = use_nvdec is None and use_gpu is not False and os.getenv("HVD_NVDEC") == "1"
+            if use_nvdec is True or nvdec_opt_in:
                 if stats is not None:
-                    stats.native_frames_hashed = len(gpu_hashes)
-                    stats.quality_threshold = CUDA_QUALITY_THRESHOLD
-                    stats.quality_rejected_frames = sum(quality_counts[:CUDA_QUALITY_THRESHOLD])
-                    stats.quality_accepted_frames = sum(quality_counts[CUDA_QUALITY_THRESHOLD:])
-                    stats.unique_retained_frame_hashes = len(phash.bytes) // vpdq.VpdqHash.bytesPerPdqHash
-                    stats.quality_histogram = [(score, count) for score, count in enumerate(quality_counts) if count]
-                return phash
+                    stats.decode_backend = "nvdec"
+                try:
+                    return Vpdq._hash_sampled_frames(
+                        Vpdq._frame_extract_nvdec(video, stats), num_threads, stats, gpu_mode
+                    )
+                except _NvdecError as exc:
+                    if use_nvdec is True:
+                        raise
+                    if stats is not None:
+                        stats = VideoHashStats(input_read_completed=True, nvdec_fallback_reason=str(exc))
 
-            assert cpu_hasher is not None
-            if diagnostics_callback is None:
-                return cpu_hasher.finish()
-            phash, quality_counts, quality_threshold = cpu_hasher.finish_with_stats()
-            assert stats is not None
-            quality_counts = [int(count) for count in quality_counts]
-            stats.native_frames_hashed = sum(quality_counts)
-            stats.quality_threshold = quality_threshold
-            stats.quality_rejected_frames = sum(quality_counts[:quality_threshold])
-            stats.quality_accepted_frames = sum(quality_counts[quality_threshold:])
-            stats.unique_retained_frame_hashes = len(phash.bytes) // vpdq.VpdqHash.bytesPerPdqHash
-            stats.quality_histogram = [(score, count) for score, count in enumerate(quality_counts) if count]
-            return phash
+            return Vpdq._hash_sampled_frames(Vpdq.frame_extract_pyav(video, stats), num_threads, stats, gpu_mode)
         finally:
             if diagnostics_callback is not None and stats is not None:
                 diagnostics_callback(stats)

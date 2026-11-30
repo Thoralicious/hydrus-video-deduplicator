@@ -26,6 +26,12 @@ To launch the GUI, add `--gui` and install the GUI dependencies. See all command
 
 HVD saves hashing progress to its database and continues from that progress on later runs. You can interrupt processing with `Ctrl+C` and resume later. This is useful when the first hashing pass would take a long time.
 
+## NVIDIA hardware decode
+
+Set `HVD_NVDEC=1` in the environment or in HVD's `.env` file to try NVDEC when hashing new videos. This requires an NVIDIA GPU and PyAV 18.1.1 or newer built with CUDA decode support. If you are using an older PyAV version, upgrade it in HVD's Python environment to enable NVDEC. HVD retries with software decode if NVDEC cannot decode a video. Only sampled frames are downloaded for the existing CPU resize and RGB conversion. NVDEC can reduce CPU use, with throughput varying by video and machine.
+
+Use `--diagnostic-mode --trace` to check `decode_backend` and `nvdec_fallback_reason` in the `video_hash_frame_stats` event.
+
 ## Select videos with a Hydrus query
 
 Use `--query` to choose which videos HVD processes. The query uses Hydrus tag syntax. For example, to select videos tagged `character:batman`:
