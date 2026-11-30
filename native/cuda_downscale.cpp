@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <array>
 #include <cstdint>
 #include <fstream>
@@ -77,8 +78,11 @@ public:
     CuResult (HVD_CUDA_CALL *m_init)(unsigned int) = nullptr;
     CuResult (HVD_CUDA_CALL *m_device_get_count)(int*) = nullptr;
     CuResult (HVD_CUDA_CALL *m_device_get)(CuDevice*, int) = nullptr;
-    CuResult (HVD_CUDA_CALL *m_context_create)(CuContext*, unsigned int, CuDevice) = nullptr;
-    CuResult (HVD_CUDA_CALL *m_context_destroy)(CuContext) = nullptr;
+    CuResult (HVD_CUDA_CALL *m_primary_state)(CuDevice, unsigned int*, int*) = nullptr;
+    CuResult (HVD_CUDA_CALL *m_primary_flags)(CuDevice, unsigned int) = nullptr;
+    CuResult (HVD_CUDA_CALL *m_primary_retain)(CuContext*, CuDevice) = nullptr;
+    CuResult (HVD_CUDA_CALL *m_primary_release)(CuDevice) = nullptr;
+    CuResult (HVD_CUDA_CALL *m_pointer_attribute)(void*, int, CuDevicePtr) = nullptr;
     CuResult (HVD_CUDA_CALL *m_context_push)(CuContext) = nullptr;
     CuResult (HVD_CUDA_CALL *m_context_pop)(CuContext*) = nullptr;
     CuResult (HVD_CUDA_CALL *m_module_load_data)(CuModule*, const void*) = nullptr;
@@ -121,8 +125,11 @@ private:
         m_init = load_symbol<decltype(m_init)>("cuInit");
         m_device_get_count = load_symbol<decltype(m_device_get_count)>("cuDeviceGetCount");
         m_device_get = load_symbol<decltype(m_device_get)>("cuDeviceGet");
-        m_context_create = load_symbol<decltype(m_context_create)>("cuCtxCreate_v2");
-        m_context_destroy = load_symbol<decltype(m_context_destroy)>("cuCtxDestroy_v2");
+        m_primary_state = load_symbol<decltype(m_primary_state)>("cuDevicePrimaryCtxGetState");
+        m_primary_flags = load_symbol<decltype(m_primary_flags)>("cuDevicePrimaryCtxSetFlags_v2");
+        m_primary_retain = load_symbol<decltype(m_primary_retain)>("cuDevicePrimaryCtxRetain");
+        m_primary_release = load_symbol<decltype(m_primary_release)>("cuDevicePrimaryCtxRelease_v2");
+        m_pointer_attribute = load_symbol<decltype(m_pointer_attribute)>("cuPointerGetAttribute");
         m_context_push = load_symbol<decltype(m_context_push)>("cuCtxPushCurrent_v2");
         m_context_pop = load_symbol<decltype(m_context_pop)>("cuCtxPopCurrent_v2");
         m_module_load_data = load_symbol<decltype(m_module_load_data)>("cuModuleLoadData");
@@ -171,9 +178,13 @@ public:
             }
             CuDevice device{};
             m_driver.check(m_driver.m_device_get(&device, 0), "cuDeviceGet");
-            m_driver.check(m_driver.m_context_create(&m_context, 0, device), "cuCtxCreate");
-            CuContext current_context{};
-            m_driver.check(m_driver.m_context_pop(&current_context), "cuCtxPopCurrent");
+            unsigned int context_flags{};
+            int context_active{};
+            m_driver.check(m_driver.m_primary_state(device, &context_flags, &context_active), "cuDevicePrimaryCtxGetState");
+            // FFmpeg's CUDA hardware device requests blocking synchronization.
+            if (!context_active)
+                m_driver.check(m_driver.m_primary_flags(device, 4), "cuDevicePrimaryCtxSetFlags");
+            m_driver.check(m_driver.m_primary_retain(&m_context, device), "cuDevicePrimaryCtxRetain");
             {
                 ContextGuard context_guard(m_driver, m_context);
                 m_driver.check(m_driver.m_module_load_data(&m_module, ptx.data()), "cuModuleLoadData");
@@ -182,6 +193,18 @@ public:
                 m_driver.check(m_driver.m_module_get_function(&m_box_columns, m_module, "box_columns"), "cuModuleGetFunction(box_columns)");
                 m_driver.check(m_driver.m_module_get_function(&m_decimate, m_module, "decimate_64"), "cuModuleGetFunction(decimate_64)");
 
+                m_driver.check(m_driver.m_module_get_function(&m_nv12, m_module, "nv12_luma"), "nv12_luma");
+                m_driver.check(m_driver.m_module_get_function(&m_dct_rows, m_module, "pdq_dct_rows"), "pdq_dct_rows");
+                m_driver.check(m_driver.m_module_get_function(&m_finish, m_module, "pdq_finish"), "pdq_finish");
+                m_driver.check(m_driver.m_memory_allocate(&m_weights, 1024 * sizeof(float)), "cuMemAlloc(weights)");
+                m_driver.check(m_driver.m_memory_allocate(&m_dct, 1024 * sizeof(float)), "cuMemAlloc(dct)");
+                m_driver.check(m_driver.m_memory_allocate(&m_hash, 36), "cuMemAlloc(hash)");
+                std::array<float, 1024> weights{};
+                const float scale = std::sqrt(2.0 / 64.0);
+                for (int i = 0; i < 16; ++i)
+                    for (int j = 0; j < 64; ++j)
+                        weights[i * 64 + j] = scale * std::cos((3.14159265358979323846 / 128.0) * (i + 1) * (2 * j + 1));
+                m_driver.check(m_driver.m_copy_host_to_device(m_weights, weights.data(), sizeof(weights)), "cuMemcpyHtoD(weights)");
                 m_driver.check(m_driver.m_memory_allocate(&m_rgb, kMaximumBatchSize * kRgbBytesPerFrame), "cuMemAlloc(rgb)");
                 m_driver.check(m_driver.m_memory_allocate(&m_luma_a, kMaximumBatchSize * kLumaBytesPerFrame), "cuMemAlloc(luma_a)");
                 m_driver.check(m_driver.m_memory_allocate(&m_luma_b, kMaximumBatchSize * kLumaBytesPerFrame), "cuMemAlloc(luma_b)");
@@ -238,6 +261,43 @@ public:
         return downscaled;
     }
 
+    std::array<unsigned char, 36> hash_nv12(std::uint64_t y, std::uint64_t uv, int pitch_y, int pitch_uv,
+                                          int width, int height, int matrix, bool full_range, int chroma_location)
+    {
+        if (chroma_location < 0 || chroma_location > 6)
+            throw std::invalid_argument("Unsupported chroma location");
+        if (!y || !uv || width < 2 || height < 2 || (width & 1) || (height & 1) ||
+            pitch_y < width || pitch_uv < width || (matrix != 1 && matrix != 5 && matrix != 6 && matrix != 2))
+            throw std::invalid_argument("Unsupported NV12 frame geometry or color matrix");
+        ContextGuard guard(m_driver, m_context);
+        CuContext owner{};
+        m_driver.check(m_driver.m_pointer_attribute(&owner, 1, y), "cuPointerGetAttribute(Y)");
+        if (owner != m_context) throw std::invalid_argument("NVDEC must use CUDA device 0 primary context");
+        m_driver.check(m_driver.m_pointer_attribute(&owner, 1, uv), "cuPointerGetAttribute(UV)");
+        if (owner != m_context) throw std::invalid_argument("NVDEC planes have different CUDA contexts");
+        // PyAV's mapped decode output is ready before it yields the frame. The synchronous
+        // result below keeps its surfaces alive until every consumer kernel has finished.
+        int range = full_range ? 1 : 0;
+        void* input[] = {&y, &uv, &pitch_y, &pitch_uv, &width, &height, &matrix, &range, &chroma_location, &m_luma_a};
+        launch(m_nv12, 1024, 256, input);
+        int count = 1;
+        void* rows[] = {&m_luma_a, &m_luma_b, &count};
+        void* columns[] = {&m_luma_b, &m_luma_a, &count};
+        for (int pass = 0; pass < 2; ++pass) {
+            launch(m_box_rows, 4, 128, rows);
+            launch(m_box_columns, 4, 128, columns);
+        }
+        void* decimate[] = {&m_luma_a, &m_output, &count};
+        launch(m_decimate, 16, 256, decimate);
+        void* dct[] = {&m_output, &m_weights, &m_dct};
+        launch(m_dct_rows, 4, 256, dct);
+        void* finish[] = {&m_output, &m_weights, &m_dct, &m_hash};
+        launch(m_finish, 1, 256, finish);
+        std::array<unsigned char, 36> result{};
+        m_driver.check(m_driver.m_copy_device_to_host(result.data(), m_hash, result.size()), "cuMemcpyDtoH(hash)");
+        return result;
+    }
+
 private:
     class ContextGuard {
     public:
@@ -259,6 +319,10 @@ private:
     Driver m_driver;
     CuContext m_context = nullptr;
     CuModule m_module = nullptr;
+    CuFunction m_nv12 = nullptr;
+    CuFunction m_dct_rows = nullptr;
+    CuFunction m_finish = nullptr;
+    CuDevicePtr m_weights = 0, m_dct = 0, m_hash = 0;
     CuFunction m_luma_rgb = nullptr;
     CuFunction m_box_rows = nullptr;
     CuFunction m_box_columns = nullptr;
@@ -279,6 +343,9 @@ private:
     {
         if (m_context != nullptr) {
             if (m_driver.m_context_push != nullptr && m_driver.m_context_push(m_context) == 0) {
+                if (m_hash != 0) m_driver.m_memory_free(m_hash);
+                if (m_dct != 0) m_driver.m_memory_free(m_dct);
+                if (m_weights != 0) m_driver.m_memory_free(m_weights);
                 if (m_output != 0) m_driver.m_memory_free(m_output);
                 if (m_luma_b != 0) m_driver.m_memory_free(m_luma_b);
                 if (m_luma_a != 0) m_driver.m_memory_free(m_luma_a);
@@ -286,7 +353,7 @@ private:
                 if (m_module != nullptr) m_driver.m_module_unload(m_module);
                 CuContext current{};
                 m_driver.m_context_pop(&current);
-                m_driver.m_context_destroy(m_context);
+                m_driver.m_primary_release(0);
             }
             m_context = nullptr;
         }
@@ -310,6 +377,12 @@ CudaDownscaler::~CudaDownscaler()
 std::vector<float> CudaDownscaler::downscale_frames(const unsigned char* packed_rgb, std::size_t frame_count)
 {
     return m_impl->downscale_frames(packed_rgb, frame_count);
+}
+
+std::array<unsigned char, 36> CudaDownscaler::hash_nv12(std::uint64_t y, std::uint64_t uv,
+    int pitch_y, int pitch_uv, int width, int height, int matrix, bool full_range, int chroma_location)
+{
+    return m_impl->hash_nv12(y, uv, pitch_y, pitch_uv, width, height, matrix, full_range, chroma_location);
 }
 
 namespace {
@@ -396,6 +469,15 @@ std::vector<float> cuda_downscale_frames(const unsigned char* packed_rgb, std::s
     }
     std::lock_guard<std::mutex> lock(g_cuda_mutex);
     return g_cuda_downscaler->downscale_frames(packed_rgb, frame_count);
+}
+
+std::array<unsigned char, 36> cuda_hash_nv12(std::uint64_t y, std::uint64_t uv, int pitch_y, int pitch_uv,
+    int width, int height, int matrix, bool full_range, int chroma_location, const std::string& ptx_path)
+{
+    if (!cuda_hashing_available(ptx_path))
+        throw std::runtime_error("NVIDIA GPU hashing is unavailable: " + cuda_hashing_error(ptx_path));
+    std::lock_guard<std::mutex> lock(g_cuda_mutex);
+    return g_cuda_downscaler->hash_nv12(y, uv, pitch_y, pitch_uv, width, height, matrix, full_range, chroma_location);
 }
 
 } // namespace hvd_native

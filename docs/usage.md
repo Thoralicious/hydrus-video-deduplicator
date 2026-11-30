@@ -32,6 +32,12 @@ Set `HVD_NVDEC=1` in the environment or in HVD's `.env` file to try NVDEC when h
 
 Use `--diagnostic-mode --trace` to check `decode_backend` and `nvdec_fallback_reason` in the `video_hash_frame_stats` event.
 
+For the experimental GPU resident path, also set `HVD_NVDEC_GPU_RESIDENT=1`. This path requires PyAV with the public `VideoFrame.chroma_location` property, verified with PyAV 19.0.2 on Python 3.12. Older PyAV installations use software decode when this path is requested through the environment. NVDEC surfaces stay on device through point resizing, YUV-to-RGB-to-luminance conversion, the Jarosz filter, quality scoring, DCT, and hash quantization. Each selected frame returns only its 32-byte hash and 4-byte quality score. The CPU still handles file access, demuxing, timestamp selection, and combining the frame hashes.
+
+This path currently accepts progressive 8-bit YUV 4:2:0, even dimensions, and BT.601 or BT.709 color matrices. HVD queries device 0's NVDEC capabilities before decoding and routes incompatible streams through software decode. If a stream changes to an unsupported format during decoding, HVD restarts the file through software decode. Setting `use_nvdec=True` in the Python API requires the requested path and raises on failure.
+
+GPU color conversion uses libswscale-compatible integer arithmetic and honors each frame's chroma sample location. The earlier conversion caused differences of 0–4 bits per frame hash. After correction, all 35 sampled frames across three H.264/HEVC clips matched exactly. Resized RGB also matched byte for byte in 112 synthetic cases covering four sizes, seven chroma locations, BT.601/709, and full/limited range. These checks establish parity for the tested inputs and PyAV/FFmpeg build. Keep the path experimental pending representative library validation. Trace events set `gpu_resident=true` when this path completed. The switch applies to newly hashed videos.
+
 ## Select videos with a Hydrus query
 
 Use `--query` to choose which videos HVD processes. The query uses Hydrus tag syntax. For example, to select videos tagged `character:batman`:

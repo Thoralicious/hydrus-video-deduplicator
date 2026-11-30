@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -337,6 +338,17 @@ PYBIND11_MODULE(_native, m)
             error = hvd_native::cuda_hashing_error(ptx_path);
         }
         return error;
+    });
+    m.def("hash_nv12_cuda", [](std::uint64_t y, std::uint64_t uv, int pitch_y, int pitch_uv,
+        int width, int height, int matrix, bool full_range, int chroma_location, const std::string& ptx_path) {
+        std::array<unsigned char, 36> result{};
+        {
+            py::gil_scoped_release release;
+            result = hvd_native::cuda_hash_nv12(y, uv, pitch_y, pitch_uv, width, height, matrix, full_range, chroma_location, ptx_path);
+        }
+        unsigned int quality{};
+        std::memcpy(&quality, result.data() + 32, sizeof(quality));
+        return py::make_tuple(py::bytes(reinterpret_cast<const char*>(result.data()), 32), quality);
     });
     m.def("hash_frames_cuda", [](const std::vector<py::bytes>& images, const std::string& ptx_path) {
         constexpr std::size_t rgb_bytes_per_frame = 512U * 512U * 3U;

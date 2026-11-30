@@ -60,6 +60,7 @@ class VideoHashStats:
     quality_accepted_frames: int = 0
     unique_retained_frame_hashes: int = 0
     quality_histogram: list[tuple[int, int]] = field(default_factory=list)
+    gpu_resident: bool = False
     decode_backend: str = "software"
     nvdec_fallback_reason: str | None = None
 
@@ -100,7 +101,8 @@ class Vpdq:
 
     @staticmethod
     def frame_extract_pyav(
-        video_bytes: bytes, stats: VideoHashStats | None = None, *, hwaccel: HWAccel | None = None
+        video_bytes: bytes, stats: VideoHashStats | None = None, *,
+        hwaccel: HWAccel | None = None, device_frames: bool = False,
     ) -> Generator[av.VideoFrame, None, None]:
         """Extract frames from video"""
         hardware_options = {"hwaccel": hwaccel} if hwaccel is not None else {}
@@ -189,7 +191,7 @@ class Vpdq:
                         last_frame_timestamp = frame_timestamp
 
                     if should_sample:
-                        sampled_frame = frame.reformat(
+                        sampled_frame = frame if device_frames else frame.reformat(
                             width=DOWNSCALE_DIMENSIONS,
                             height=DOWNSCALE_DIMENSIONS,
                             format="rgb24",
@@ -219,7 +221,9 @@ class Vpdq:
                     frame_index += 1
 
     @staticmethod
-    def _frame_extract_nvdec(video: bytes, stats: VideoHashStats | None) -> Generator[av.VideoFrame, None, None]:
+    def _frame_extract_nvdec(
+        video: bytes, stats: VideoHashStats | None, *, gpu_resident: bool = False
+    ) -> Generator[av.VideoFrame, None, None]:
         # Older releases lose frame properties such as chroma location when downloading CUDA frames.
         version = re.match(r"(\d+)\.(\d+)\.(\d+)", av.__version__)
         if version is None or tuple(map(int, version.groups())) < NVDEC_MIN_PYAV:
@@ -228,13 +232,26 @@ class Vpdq:
         try:
             from av.codec.hwaccel import HWAccel
 
-            # Download only selected frames when PyAV reformats them to RGB24.
-            hwaccel = HWAccel("cuda", allow_software_fallback=False, is_hw_owned=True)
+            if gpu_resident:
+                if not hasattr(av.VideoFrame, "chroma_location"):
+                    raise _NvdecError("GPU resident preprocessing requires PyAV with frame chroma_location (19.0.2+)")
+                from .nvdec import check_stream
+
+                with av.open(io.BytesIO(video)) as probe:
+                    if not probe.streams.video:
+                        raise _NvdecError("Video stream not found")
+                    reason = check_stream(probe.streams.video[0].codec_context)
+                    if reason:
+                        raise _NvdecError(reason)
+            hwaccel = HWAccel(
+                "cuda", device="0", options={"primary_ctx": "1"},
+                allow_software_fallback=False, is_hw_owned=True,
+            )
         except (ImportError, TypeError) as exc:
             raise _NvdecError("This PyAV build does not support device-owned CUDA frames") from exc
 
         try:
-            yield from Vpdq.frame_extract_pyav(video, stats, hwaccel=hwaccel)
+            yield from Vpdq.frame_extract_pyav(video, stats, hwaccel=hwaccel, device_frames=gpu_resident)
         except _NvdecError:
             raise
         except (av.error.FFmpegError, RuntimeError) as exc:
@@ -249,6 +266,25 @@ class Vpdq:
         gpu_hashes: list[tuple[bytes, int]] = []
         with closing(frames):
             for frame in frames:
+                if frame.format.name == "cuda":
+                    if not gpu_mode or frame.sw_format.name != "nv12" or frame.interlaced_frame:
+                        raise _NvdecError("GPU preprocessing requires progressive 8-bit NV12")
+                    if not 0 <= frame.chroma_location <= 6:
+                        raise _NvdecError("Unsupported chroma sample location")
+                    if frame.colorspace not in (1, 2, 5, 6) or frame.color_range not in (0, 1, 2):
+                        raise _NvdecError("Unsupported GPU preprocessing color metadata")
+                    y, uv = frame.planes
+                    try:
+                        gpu_hashes.append(
+                            vpdq.hash_nv12_cuda(
+                                y.buffer_ptr, uv.buffer_ptr, y.line_size, uv.line_size,
+                                frame.width, frame.height, frame.colorspace, frame.color_range == 2,
+                                frame.chroma_location, str(CUDA_KERNEL_PATH),
+                            )
+                        )
+                    except (RuntimeError, ValueError) as exc:
+                        raise _NvdecError(f"GPU preprocessing failed: {exc}") from exc
+                    continue
                 frame_bytes = bytes(frame.planes[0])
                 if cpu_hasher is not None:
                     cpu_hasher.hash_frame(frame_bytes)
@@ -294,6 +330,7 @@ class Vpdq:
         use_gpu: bool | None = None,
         *,
         use_nvdec: bool | None = None,
+        gpu_resident: bool | None = None,
     ) -> VpdqHash:
         """Hash a video, using available CUDA hardware automatically.
 
@@ -301,6 +338,8 @@ class Vpdq:
         Set use_nvdec=True to require NVDEC or use_nvdec=False to use software decode.
         HVD_NVDEC=1 enables NVDEC with software fallback when use_nvdec is unset
         and CPU hashing has not been explicitly forced.
+        HVD_NVDEC_GPU_RESIDENT=1 enables experimental GPU preprocessing and PDQ completion.
+        GPU preprocessing requires frame chroma-location metadata (PyAV 19.0.2+).
         """
         stats = VideoHashStats() if diagnostics_callback is not None else None
         try:
@@ -321,13 +360,23 @@ class Vpdq:
             if gpu_mode is None:
                 gpu_mode = vpdq.cuda_hashing_ready()
 
+            if gpu_resident is None:
+                gpu_resident = os.getenv("HVD_NVDEC_GPU_RESIDENT") == "1"
             nvdec_opt_in = use_nvdec is None and use_gpu is not False and os.getenv("HVD_NVDEC") == "1"
             if use_nvdec is True or nvdec_opt_in:
+                if gpu_resident and use_gpu is False:
+                    raise ValueError("GPU resident hashing requires GPU hashing")
+                if gpu_resident:
+                    gpu_mode = vpdq.cuda_hashing_available(str(CUDA_KERNEL_PATH))
                 if stats is not None:
                     stats.decode_backend = "nvdec"
+                    stats.gpu_resident = gpu_resident
                 try:
+                    if gpu_resident and not gpu_mode:
+                        raise _NvdecError("CUDA kernels are unavailable for GPU resident hashing")
                     return Vpdq._hash_sampled_frames(
-                        Vpdq._frame_extract_nvdec(video, stats), num_threads, stats, gpu_mode
+                        Vpdq._frame_extract_nvdec(video, stats, gpu_resident=gpu_resident),
+                        num_threads, stats, gpu_mode,
                     )
                 except _NvdecError as exc:
                     if use_nvdec is True:

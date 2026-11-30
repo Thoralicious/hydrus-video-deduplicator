@@ -244,6 +244,7 @@ class FileHasher:
             input_read_completed=stats.input_read_completed,
             decode_completed=stats.decode_completed,
             decode_backend=stats.decode_backend,
+            gpu_resident=stats.gpu_resident,
             nvdec_fallback_reason=stats.nvdec_fallback_reason,
             stream_average_rate=stats.stream_average_rate,
             stream_base_rate=stats.stream_base_rate,
