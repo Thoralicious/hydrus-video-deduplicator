@@ -17,13 +17,20 @@ def compute_phash(
     video: Path | str | bytes,
     num_threads: int = 0,
     diagnostics_callback: Callable[[VideoHashStats], None] | None = None,
+    *,
+    use_gpu: bool | None = None,
+    use_nvdec: bool | None = None,
+    gpu_resident: bool | None = None,
 ) -> VpdqHash:
     """
     Calculate the perceptual hash of a video.
 
     Returns the perceptual hash of the video.
     """
-    phash = Vpdq.computeHash(video, num_threads, diagnostics_callback=diagnostics_callback)
+    phash = Vpdq.computeHash(
+        video, num_threads, diagnostics_callback=diagnostics_callback,
+        use_gpu=use_gpu, use_nvdec=use_nvdec, gpu_resident=gpu_resident,
+    )
     return phash
 
 

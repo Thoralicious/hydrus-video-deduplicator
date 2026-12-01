@@ -258,6 +258,20 @@ class Vpdq:
             raise _NvdecError(f"NVDEC decode failed: {exc}") from exc
 
     @staticmethod
+    def gpu_resident_incompatibility(video: Path | str | bytes) -> str | None:
+        """Return why a stream must use software decode, without starting NVDEC."""
+        from .nvdec import check_stream
+
+        try:
+            source = io.BytesIO(video) if isinstance(video, bytes) else str(video)
+            with av.open(source) as probe:
+                if not probe.streams.video:
+                    return "Video stream not found"
+                return check_stream(probe.streams.video[0].codec_context)
+        except (av.error.FFmpegError, OSError, RuntimeError) as exc:
+            return f"Stream compatibility probe failed: {exc}"
+
+    @staticmethod
     def _hash_sampled_frames(
         frames: Generator[av.VideoFrame, None, None], num_threads: int, stats: VideoHashStats | None, gpu_mode: bool
     ) -> VpdqHash:

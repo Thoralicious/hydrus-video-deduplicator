@@ -6,13 +6,14 @@ import json
 import logging
 import math
 import os
+import queue
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Lock
+from threading import Condition, Event, Lock
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
@@ -36,6 +37,7 @@ from .db_lock import DatabaseBusyError, database_lock
 from .frame_index_search import FrameIndexError, run_frame_index_search, service_context
 from .hashing import compute_phash
 from .page_logger import HydrusPageLogger
+from .vpdqpy.vpdqpy import Vpdq
 from hydrusvideodeduplicator import _native as vpdq
 
 
@@ -269,7 +271,7 @@ class FileHasher:
             quality_histogram=stats.quality_histogram,
         )
 
-    def _phash_file(self, file: bytes | Path, source="unknown", file_hash=None) -> bytes:
+    def _phash_file(self, file: bytes | Path, source="unknown", file_hash=None, *, decode_backend=None) -> bytes:
         try:
             diagnostics_callback = None
             if self.diagnostics is not None and self.diagnostics.trace_enabled:
@@ -278,7 +280,12 @@ class FileHasher:
 
                 diagnostics_callback = record_stats
             with self.diagnostics.operation("decode_and_perceptual_hash") if self.diagnostics else nullcontext():
-                phash = compute_phash(file, self.num_threads, diagnostics_callback=diagnostics_callback)
+                phash = compute_phash(
+                    file, self.num_threads, diagnostics_callback=diagnostics_callback,
+                    use_gpu=True if decode_backend in {"software", "nvdec"} else None,
+                    use_nvdec=False if decode_backend == "software" else True if decode_backend == "nvdec" else None,
+                    gpu_resident=True if decode_backend == "nvdec" else None,
+                )
             phash_bytes: bytes = phash.bytes
         except OSError as exc:
             if isinstance(file, Path):
@@ -293,6 +300,36 @@ class FileHasher:
             raise FailedPerceptualHashException("phash_str was None or len not multiple of 32.")
 
         return phash_bytes
+
+    def _hash_resolved_input(self, file_hash: str, source_file: bytes | Path, source: str, backend: str):
+        """Hash a loaded file on the requested decode path, retrying NVDEC failures in software."""
+        try:
+            phash = self._phash_file(source_file, source, file_hash, decode_backend=backend)
+        except (FailedPerceptualHashException, OSError) as exc:
+            if backend != "nvdec":
+                return FailedPerceptuallyHashedFile(file_hash, exc)
+            if self.diagnostics:
+                self.diagnostics.emit("decode_balance_nvdec_retry", file_hash=file_hash, reason=str(exc))
+            try:
+                phash = self._phash_file(source_file, source, file_hash, decode_backend="software")
+            except (FailedPerceptualHashException, OSError) as retry_exc:
+                return FailedPerceptuallyHashedFile(file_hash, retry_exc)
+        if self.diagnostics:
+            self.diagnostics.emit("video_buffer_used", file_hash=file_hash,
+                                  delivery=source, decode_route=backend)
+        return PerceptuallyHashedFile(file_hash, phash)
+
+    def _resolve_hash_input(self, file_hash: str):
+        """Resolve one file once so a CPU reroute does not download it again."""
+        local_path = self._local_file_path(file_hash)
+        if local_path is not None:
+            return local_path, "local_path"
+        try:
+            return self._fetch_file(file_hash), "hydrus_http"
+        except HydrusApiException as exc:
+            if exc.transport_failure and not self.circuit_breakers.http_open:
+                time.sleep(3)
+            return FailedPerceptuallyHashedFile(file_hash, exc), "hydrus_http"
 
     def prepare_buffer(self, file_hash: str, size: int) -> tuple[bytes, bool] | None:
         """Fetch a bounded input buffer, preferring the local Hydrus file path."""
@@ -728,12 +765,263 @@ class HydrusVideoDeduplicator:
         all_phashed_files = self.db.get_phashed_files()
         return [file_hash for file_hash in file_hashes if file_hash not in all_phashed_files]
 
+    def _add_perceptual_hashes_balanced(self, video_hashes: Sequence[str]) -> PerceptualHashingStats:
+        """Run one software decoder and one NVDEC decoder against a shared FIFO."""
+        if os.environ.get("HVD_NVDEC") != "1" or os.environ.get("HVD_NVDEC_GPU_RESIDENT") != "1":
+            raise RuntimeError(
+                "Decode balancing requires HVD_NVDEC=1 and HVD_NVDEC_GPU_RESIDENT=1."
+            )
+
+        stats = PerceptualHashingStats()
+        task_queue: queue.Queue = queue.Queue()
+        cpu_only_queue: queue.Queue = queue.Queue()
+        result_queue: queue.Queue = queue.Queue()
+        nvdec_done = Event()
+        stop_workers = Event()
+        memory_budget = max(1, input_buffer_budget())
+        memory_condition = Condition()
+        reserved_bytes = 0
+        circuit_breakers = HashingCircuitBreakers()
+        if self.diagnostics:
+            self.diagnostics.emit("decode_balance_start", software_workers=1, nvdec_workers=1,
+                                  input_memory_budget_bytes=memory_budget, total_files=len(video_hashes))
+        session_factory = getattr(self.client.client, "new_session_client", None)
+        with ExitStack() as stack:
+            apis = []
+            for _ in range(2):
+                api = session_factory() if callable(session_factory) else self.client.client
+                if api is not self.client.client and getattr(api, "session", None) is not None:
+                    stack.callback(api.session.close)
+                apis.append(api)
+            cpu_hasher, nvdec_hasher = [
+                FileHasher(self.client, self.job_count, self.diagnostics, api=api,
+                           circuit_breakers=circuit_breakers)
+                for api in apis
+            ]
+            file_sizes = {}
+            for start in range(0, len(video_hashes), 128):
+                try:
+                    response = cpu_hasher.api.get_file_metadata(
+                        hashes=video_hashes[start:start + 128],
+                        create_new_file_ids=False,
+                        include_services_object=False,
+                    )
+                    file_sizes.update({row["hash"]: row.get("size") for row in response["metadata"]})
+                except (hydrus_api.HydrusAPIException, RequestException, KeyError, TypeError, ValueError):
+                    pass
+
+            def reserve_input(file_hash, *, interrupt_on_cpu_only=False):
+                nonlocal reserved_bytes
+                size = file_sizes.get(file_hash)
+                size = size if isinstance(size, int) and size > 0 else memory_budget
+                with memory_condition:
+                    while not stop_workers.is_set():
+                        if interrupt_on_cpu_only and not cpu_only_queue.empty():
+                            return None
+                        if reserved_bytes == 0 or (size <= memory_budget and reserved_bytes + size <= memory_budget):
+                            reserved_bytes += size
+                            return size
+                        memory_condition.wait(timeout=0.1)
+                return None
+
+            def release_input(size):
+                nonlocal reserved_bytes
+                if size is None:
+                    return
+                with memory_condition:
+                    reserved_bytes = max(0, reserved_bytes - size)
+                    memory_condition.notify_all()
+
+            for index, file_hash in enumerate(video_hashes):
+                task_queue.put((index, file_hash, None, None, False, None))
+
+            def run_nvdec_worker():
+                try:
+                    while not stop_workers.is_set():
+                        if circuit_breakers.http_open:
+                            stop_workers.set()
+                            break
+                        try:
+                            task = task_queue.get_nowait()
+                        except queue.Empty:
+                            break
+                        if task is None:
+                            continue
+                        index, file_hash, source_file, source, _forced_cpu, held_bytes = task
+                        if held_bytes is None:
+                            held_bytes = reserve_input(file_hash)
+                        if held_bytes is None:
+                            break
+                        handed_to_cpu = False
+                        try:
+                            if source_file is None:
+                                source_file, source = nvdec_hasher._resolve_hash_input(file_hash)
+                            if isinstance(source_file, FailedPerceptuallyHashedFile):
+                                result = source_file
+                            else:
+                                reason = Vpdq.gpu_resident_incompatibility(source_file)
+                                if reason:
+                                    if self.diagnostics:
+                                        self.diagnostics.emit("decode_balance_route", file_hash=file_hash,
+                                                              route="software", reason=reason)
+                                    cpu_only_queue.put((index, file_hash, source_file, source, True, held_bytes))
+                                    handed_to_cpu = True
+                                    continue
+                                if self.diagnostics:
+                                    self.diagnostics.emit("decode_balance_route", file_hash=file_hash,
+                                                          route="nvdec", reason=None)
+                                with self.diagnostics.operation("video_fetch_and_hash", file_hash=file_hash) if self.diagnostics else nullcontext():
+                                    result = nvdec_hasher._hash_resolved_input(
+                                        file_hash, source_file, source, "nvdec"
+                                    )
+                        except Exception as exc:
+                            result = FailedPerceptuallyHashedFile(file_hash, exc)
+                        finally:
+                            if not handed_to_cpu:
+                                release_input(held_bytes)
+                        result_queue.put((index, file_hash, result))
+                        if self.diagnostics:
+                            self.diagnostics.emit("decode_balance_result_ready", file_hash=file_hash,
+                                                  worker="nvdec")
+                finally:
+                    nvdec_done.set()
+
+            def run_cpu_worker():
+                while not stop_workers.is_set():
+                    if circuit_breakers.http_open:
+                        stop_workers.set()
+                        break
+                    task = None
+                    try:
+                        task = cpu_only_queue.get_nowait()
+                    except queue.Empty:
+                        try:
+                            task = task_queue.get(timeout=0.05)
+                        except queue.Empty:
+                            if nvdec_done.is_set() and cpu_only_queue.empty() and task_queue.empty():
+                                return
+                            continue
+                    if task is None:
+                        continue
+                    index, file_hash, source_file, source, forced_cpu, held_bytes = task
+                    if held_bytes is None:
+                        held_bytes = reserve_input(file_hash, interrupt_on_cpu_only=not forced_cpu)
+                    if held_bytes is None:
+                        if stop_workers.is_set():
+                            break
+                        if not forced_cpu and not cpu_only_queue.empty():
+                            task_queue.put(task)
+                            continue
+                        break
+                    try:
+                        if source_file is None:
+                            source_file, source = cpu_hasher._resolve_hash_input(file_hash)
+                        if isinstance(source_file, FailedPerceptuallyHashedFile):
+                            result = source_file
+                        else:
+                            if self.diagnostics and not forced_cpu:
+                                self.diagnostics.emit("decode_balance_route", file_hash=file_hash,
+                                                      route="software",
+                                                      reason="CPU worker claimed shared FIFO job")
+                            with self.diagnostics.operation("video_fetch_and_hash", file_hash=file_hash) if self.diagnostics else nullcontext():
+                                result = cpu_hasher._hash_resolved_input(
+                                    file_hash, source_file, source, "software"
+                                )
+                    except Exception as exc:
+                        result = FailedPerceptuallyHashedFile(file_hash, exc)
+                    finally:
+                        release_input(held_bytes)
+                    result_queue.put((index, file_hash, result))
+                    if self.diagnostics:
+                        self.diagnostics.emit("decode_balance_result_ready", file_hash=file_hash,
+                                              worker="software")
+
+            nvdec_future = None
+            cpu_future = None
+            with ThreadPoolExecutor(max_workers=2, thread_name_prefix="hvd-decode-balance") as pool:
+                nvdec_future = pool.submit(run_nvdec_worker)
+                cpu_future = pool.submit(run_cpu_worker)
+                try:
+                    with tqdm(total=len(video_hashes), desc="Perceptually hashing files (CPU + NVDEC)",
+                              dynamic_ncols=True, unit="file", colour="BLUE") as pbar:
+                        while pbar.n < len(video_hashes):
+                            if self.should_skip_step_fn and self.should_skip_step_fn():
+                                if self.diagnostics:
+                                    self.diagnostics.emit("decode_balance_stop", reason="User skip requested")
+                                stop_workers.set()
+                                break
+                            try:
+                                index, file_hash, result = result_queue.get(timeout=0.1)
+                            except queue.Empty:
+                                if circuit_breakers.http_open:
+                                    if self.diagnostics:
+                                        self.diagnostics.emit("decode_balance_stop", reason="Hydrus HTTP circuit opened")
+                                    stop_workers.set()
+                                    stats.stopped_due_to_hydrus_outage = True
+                                    stats.skipped_after_hydrus_outage_count = len(video_hashes) - pbar.n
+                                    break
+                                if nvdec_future.done() and cpu_future.done():
+                                    if pbar.n < len(video_hashes) and not stop_workers.is_set():
+                                        nvdec_future.result()
+                                        cpu_future.result()
+                                        raise RuntimeError(
+                                            f"Decode workers produced {pbar.n} results for "
+                                            f"{len(video_hashes)} input files."
+                                        )
+                                    if self.diagnostics:
+                                        self.diagnostics.emit("decode_balance_workers_finished", results=pbar.n,
+                                                              expected=len(video_hashes), stopped=stop_workers.is_set())
+                                    break
+                                continue
+                            if isinstance(result, FailedPerceptuallyHashedFile):
+                                if isinstance(result.exc, HydrusApiException):
+                                    stats.failed_from_api_errors_count += 1
+                                    print("[red]Hydrus API error during perceptual hashing:")
+                                    print(f"{result.exc}")
+                                else:
+                                    stats.failed_from_phash_count += 1
+                                    print("[red]Failed to perceptually hash a file.")
+                                    print(f"Failed file SHA256 hash: {result.file_hash}")
+                                    print(f"{result.exc}")
+                                    if self.page_logger:
+                                        self.page_logger.add_failed_video(result.file_hash)
+                            else:
+                                with self.diagnostics.operation("database_hash_queue_write") if self.diagnostics else nullcontext():
+                                    self.db.add_to_phashed_files_queue(result.file_hash, result.perceptual_hash)
+                                stats.success_hash_count += 1
+                                if stats.success_hash_count % 4 == 0:
+                                    self.db.commit()
+                            pbar.update(1)
+                            if self.diagnostics:
+                                self.diagnostics.progress(files_hashed=pbar.n, total_files=pbar.total)
+                            if self.update_progress_callback:
+                                self.update_progress_callback(HashingProgress(complete=pbar.n, total=pbar.total))
+                            if circuit_breakers.http_open:
+                                if self.diagnostics:
+                                    self.diagnostics.emit("decode_balance_stop", reason="Hydrus HTTP circuit opened")
+                                stats.stopped_due_to_hydrus_outage = True
+                                stats.skipped_after_hydrus_outage_count = len(video_hashes) - pbar.n
+                                stop_workers.set()
+                                break
+                        if self.diagnostics:
+                            self.diagnostics.emit("decode_balance_coordinator_finished", results=pbar.n,
+                                                  expected=len(video_hashes), stopped=stop_workers.is_set())
+                except KeyboardInterrupt:
+                    stop_workers.set()
+                    raise
+
+        gc.collect()
+        return stats
+
     def add_perceptual_hashes_to_db(self, video_hashes: Sequence[str]) -> PerceptualHashingStats:
         """
         Retrieves the video from Hydrus,
         calculates the perceptual hash,
         and then add it to the database.
         """
+        if os.environ.get("HVD_CPU_GPU_DECODE_BALANCE") == "1":
+            print("[yellow]Decode balance enabled: one NVDEC worker and one software decode worker share the file queue.")
+            return self._add_perceptual_hashes_balanced(video_hashes)
         stats = PerceptualHashingStats()
         try:
             with tqdm(
