@@ -71,6 +71,22 @@ class _NvdecError(RuntimeError):
 
 class Vpdq:
     @staticmethod
+    def _validate_video_source(video_file: Path | str | bytes) -> Path | bytes:
+        """Keep local inputs as paths so decoding does not duplicate whole files in RAM."""
+        if isinstance(video_file, bytes):
+            return video_file
+        if isinstance(video_file, (Path, str)):
+            path = Path(video_file)
+            if not path.is_file():
+                raise ValueError("Failed to get video file bytes. Video does not exist")
+            return path
+        raise ValueError("Failed to get video file bytes. Invalid object type.")
+
+    @staticmethod
+    def _av_open_source(video_source: Path | bytes):
+        return io.BytesIO(video_source) if isinstance(video_source, bytes) else str(video_source)
+
+    @staticmethod
     def get_video_bytes(video_file: Path | str | bytes) -> bytes:
         """Get the bytes of a video"""
         video = bytes()
@@ -101,12 +117,12 @@ class Vpdq:
 
     @staticmethod
     def frame_extract_pyav(
-        video_bytes: bytes, stats: VideoHashStats | None = None, *,
+        video_source: Path | bytes, stats: VideoHashStats | None = None, *,
         hwaccel: HWAccel | None = None, device_frames: bool = False,
     ) -> Generator[av.VideoFrame, None, None]:
         """Extract frames from video"""
         hardware_options = {"hwaccel": hwaccel} if hwaccel is not None else {}
-        with av.open(io.BytesIO(video_bytes), **hardware_options) as container:
+        with av.open(Vpdq._av_open_source(video_source), **hardware_options) as container:
             # Check for video in video container
             video_streams = container.streams.video
             if video_streams is None or len(video_streams) < 1:
@@ -211,6 +227,8 @@ class Vpdq:
                         raise _NvdecError("NVDEC produced no frames")
                     if stats is not None:
                         stats.decode_completed = True
+                        if not isinstance(video_source, bytes):
+                            stats.input_read_completed = True
                     break
                 except av.error.InvalidDataError as exc:
                     if hwaccel is not None:
@@ -222,7 +240,7 @@ class Vpdq:
 
     @staticmethod
     def _frame_extract_nvdec(
-        video: bytes, stats: VideoHashStats | None, *, gpu_resident: bool = False
+        video: Path | bytes, stats: VideoHashStats | None, *, gpu_resident: bool = False
     ) -> Generator[av.VideoFrame, None, None]:
         # Older releases lose frame properties such as chroma location when downloading CUDA frames.
         version = re.match(r"(\d+)\.(\d+)\.(\d+)", av.__version__)
@@ -237,7 +255,7 @@ class Vpdq:
                     raise _NvdecError("GPU resident preprocessing requires PyAV with frame chroma_location (19.0.2+)")
                 from .nvdec import check_stream
 
-                with av.open(io.BytesIO(video)) as probe:
+                with av.open(Vpdq._av_open_source(video)) as probe:
                     if not probe.streams.video:
                         raise _NvdecError("Video stream not found")
                     reason = check_stream(probe.streams.video[0].codec_context)
@@ -255,7 +273,10 @@ class Vpdq:
         except _NvdecError:
             raise
         except (av.error.FFmpegError, RuntimeError) as exc:
-            raise _NvdecError(f"NVDEC decode failed: {exc}") from exc
+            errno = getattr(exc, "errno", None)
+            raise _NvdecError(
+                f"NVDEC decode failed ({type(exc).__name__}, errno={errno}): {exc}"
+            ) from exc
 
     @staticmethod
     def gpu_resident_incompatibility(video: Path | str | bytes) -> str | None:
@@ -270,6 +291,45 @@ class Vpdq:
                 return check_stream(probe.streams.video[0].codec_context)
         except (av.error.FFmpegError, OSError, RuntimeError) as exc:
             return f"Stream compatibility probe failed: {exc}"
+
+    @staticmethod
+    def gpu_resident_route_decision(
+        video: Path | str | bytes,
+    ) -> tuple[str, str | None, dict[str, str | int | None]]:
+        """Choose NVDEC or software decode using compatibility and performance policy."""
+        from .nvdec import check_stream, software_decode_preference
+
+        profile: dict[str, str | int | None] = {}
+        try:
+            source = io.BytesIO(video) if isinstance(video, bytes) else str(video)
+            with av.open(source) as probe:
+                if not probe.streams.video:
+                    return "software", "Video stream not found", profile
+
+                codec_context = probe.streams.video[0].codec_context
+                profile = {
+                    "codec": codec_context.name,
+                    "width": codec_context.width,
+                    "height": codec_context.height,
+                    "pixel_format": (
+                        codec_context.format.name if codec_context.format is not None else None
+                    ),
+                    "codec_profile": getattr(codec_context, "profile", None),
+                    "codec_level": getattr(codec_context, "level", None),
+                    "bits_per_raw_sample": getattr(codec_context, "bits_per_raw_sample", None),
+                    "colorspace": getattr(codec_context, "colorspace", None),
+                    "color_range": getattr(codec_context, "color_range", None),
+                }
+                incompatibility = check_stream(codec_context)
+                if incompatibility:
+                    return "software", incompatibility, profile
+
+                preference = software_decode_preference(codec_context)
+                if preference:
+                    return "software", preference, profile
+                return "nvdec", None, profile
+        except (av.error.FFmpegError, OSError, RuntimeError) as exc:
+            return "software", f"Stream compatibility probe failed: {exc}", profile
 
     @staticmethod
     def _hash_sampled_frames(
@@ -357,8 +417,8 @@ class Vpdq:
         """
         stats = VideoHashStats() if diagnostics_callback is not None else None
         try:
-            video = Vpdq.get_video_bytes(video_file)
-            if stats is not None:
+            video = Vpdq._validate_video_source(video_file)
+            if stats is not None and isinstance(video, bytes):
                 stats.input_read_completed = True
             if video is None:
                 raise ValueError

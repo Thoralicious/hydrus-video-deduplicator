@@ -184,7 +184,11 @@ class SearchDiagnostics:
                 totals['calls'] += 1
                 totals['inclusive_seconds'] += duration
                 totals['interrupted'] += outcome == 'interrupted'
-                self.operations.remove(item)
+                # Operations overlap across decode workers, so value-based
+                # list.remove can select another equal operation item. Remove
+                # this exact context by identity to prevent a diagnostic race
+                # from failing the video hash that just completed.
+                self.operations[:] = [active for active in self.operations if active is not item]
                 self.last_progress_at = time.monotonic()
                 self._publish(force=True)
 

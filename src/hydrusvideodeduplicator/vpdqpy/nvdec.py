@@ -72,3 +72,22 @@ def check_stream(codec_context) -> str | None:
     if ((width + 15) // 16) * ((height + 15) // 16) > max_mb:
         return "Frame macroblock count exceeds NVDEC capabilities"
     return None
+
+
+def software_decode_preference(codec_context) -> str | None:
+    """Return a performance-policy reason to decode a supported stream on CPU."""
+    codec = getattr(codec_context, "name", None)
+    if codec == "mpeg4":
+        return "CPU preferred by policy for MPEG-4 Part 2 until GPU-resident hash parity matches"
+    if codec != "h264":
+        return None
+
+    width, height = getattr(codec_context, "width", None), getattr(codec_context, "height", None)
+    if not isinstance(width, int) or not isinstance(height, int) or width <= 0 or height <= 0:
+        return None
+
+    # The initial policy follows the synthetic end-to-end A/B: software decode
+    # was faster for H.264 1080p. Include portrait streams with the same limits.
+    if max(width, height) <= 1920 and min(width, height) <= 1080:
+        return "CPU preferred by policy for H.264 at or below 1080p"
+    return None
