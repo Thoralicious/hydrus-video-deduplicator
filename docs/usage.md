@@ -78,6 +78,6 @@ When the Hydrus API address is a loopback address, HVD prefers the local file pa
 
 Network-share paths are used only when their exact share root is trusted. Set `HVD_TRUSTED_UNC_SHARE` to that root, for example `\\server\share`.
 
-HVD prefetches known-size inputs with one background worker while hashing the current video. The active and prefetched input buffers share a 768 MiB budget by default. Set `HVD_INPUT_BUFFER_MIB` to change the budget, or to `0` to disable prefetch while keeping local-path access. Video decoding and other process memory are outside this input-buffer limit.
+HVD reads trusted local-path files directly during decoding; it does not copy the full compressed file into an HVD prefetch buffer. When local-path access is unavailable, known-size HTTP inputs may be prefetched by one background worker while current videos are hashed. HTTP prefetch is bounded by both the input-buffer byte cap and a file-count cap of twice the number of active file-processing workers; the count cap follows changes in active worker count. Set `HVD_INPUT_BUFFER_MIB` in the environment or `.env` file to choose a saved input-buffer cap in MiB; `0` disables HTTP prefetch while keeping local-path access. Without a saved cap, HVD uses 25% of installed RAM when that much RAM is currently available. If RAM information cannot be read, or currently available RAM is below that threshold, HVD uses a 768 MiB fallback cap. Video decoding and other process memory are outside this input-buffer limit.
 
 See the [FAQ](./faq.md) for more help.

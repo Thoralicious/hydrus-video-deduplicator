@@ -344,20 +344,16 @@ class FileHasher:
                 time.sleep(3)
             return FailedPerceptuallyHashedFile(file_hash, exc), "hydrus_http"
 
-    def prepare_buffer(self, file_hash: str, size: int) -> tuple[bytes, bool] | None:
-        """Fetch a bounded input buffer, preferring the local Hydrus file path."""
+    def prepare_buffer(
+        self, file_hash: str, size: int, *, allow_local_path: bool = True,
+    ) -> tuple[bytes, bool] | Path | FailedPerceptuallyHashedFile | None:
+        """Prepare a bounded HTTP buffer or return a local path for direct decoding."""
         if size <= 0:
             return None
-        path = self._local_file_path(file_hash)
-        if path is not None:
-            try:
-                with path.open("rb") as source:
-                    if os.fstat(source.fileno()).st_size == size:
-                        content = source.read(size + 1)
-                        if len(content) == size:
-                            return content, True
-            except OSError:
-                self._record_local_path_failure()
+        if allow_local_path:
+            path = self._local_file_path(file_hash)
+            if path is not None:
+                return path
         if self.circuit_breakers.http_open:
             error = RuntimeError("HTTP hashing circuit is open after repeated Hydrus connection failures.")
             return FailedPerceptuallyHashedFile(file_hash, HydrusApiException(error, transport_failure=True))
@@ -376,9 +372,24 @@ class FileHasher:
             pass
         return None
 
-    def hash_buffer(self, file_hash: str, prepared: tuple[bytes, bool] | None):
+    def hash_buffer(self, file_hash: str, prepared: tuple[bytes, bool] | Path | None):
         if prepared is None:
             return self.fetch_and_phash_file(file_hash)
+        if isinstance(prepared, Path):
+            try:
+                phash = self._phash_file(prepared, source="local_path", file_hash=file_hash)
+            except OSError:
+                self._record_local_path_failure()
+                if self.diagnostics:
+                    self.diagnostics.emit("video_local_path_fallback", file_hash=file_hash)
+            except FailedPerceptualHashException:
+                if self.diagnostics:
+                    self.diagnostics.emit("video_local_path_fallback", file_hash=file_hash)
+            else:
+                if self.diagnostics:
+                    self.diagnostics.emit("video_local_path_used", file_hash=file_hash)
+                return PerceptuallyHashedFile(file_hash, phash)
+            return self._fetch_and_phash_http(file_hash)
         content, local = prepared
         try:
             phash = self._phash_file(
@@ -435,26 +446,106 @@ class FileHasher:
         return PerceptuallyHashedFile(file_hash, phash)
 
 
-def input_buffer_budget() -> int:
+DEFAULT_INPUT_BUFFER_MIB = 768
+MIB = 1024**2
+_input_buffer_budget_bytes: int | None = None
+
+
+def _system_memory_bytes() -> tuple[int, int] | None:
+    """Return installed and currently available physical RAM, when detectable."""
+    if os.name == "nt":
+        import ctypes
+
+        class MemoryStatusEx(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_uint32),
+                ("dwMemoryLoad", ctypes.c_uint32),
+                ("ullTotalPhys", ctypes.c_uint64),
+                ("ullAvailPhys", ctypes.c_uint64),
+                ("ullTotalPageFile", ctypes.c_uint64),
+                ("ullAvailPageFile", ctypes.c_uint64),
+                ("ullTotalVirtual", ctypes.c_uint64),
+                ("ullAvailVirtual", ctypes.c_uint64),
+                ("ullAvailExtendedVirtual", ctypes.c_uint64),
+            ]
+
+        try:
+            status = MemoryStatusEx()
+            status.dwLength = ctypes.sizeof(status)
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            get_memory_status = kernel32.GlobalMemoryStatusEx
+            get_memory_status.argtypes = [ctypes.POINTER(MemoryStatusEx)]
+            get_memory_status.restype = ctypes.c_int
+            success = get_memory_status(ctypes.byref(status))
+        except (AttributeError, OSError):
+            return None
+        if not success or status.ullTotalPhys <= 0:
+            return None
+        return int(status.ullTotalPhys), int(status.ullAvailPhys)
+
     try:
-        return max(0, int(os.environ.get("HVD_INPUT_BUFFER_MIB", "768"))) * 1024**2
-    except ValueError:
-        return 768 * 1024**2
+        page_size = os.sysconf("SC_PAGE_SIZE")
+        total_pages = os.sysconf("SC_PHYS_PAGES")
+        available_pages = os.sysconf("SC_AVPHYS_PAGES")
+    except (AttributeError, OSError, ValueError):
+        return None
+    if page_size <= 0 or total_pages <= 0 or available_pages < 0:
+        return None
+    return int(total_pages * page_size), int(available_pages * page_size)
+
+
+def configure_input_buffer_budget() -> int:
+    """Select the process-wide input-buffer cap after saved environment is loaded."""
+    global _input_buffer_budget_bytes
+
+    configured_mib = os.environ.get("HVD_INPUT_BUFFER_MIB")
+    if configured_mib is not None:
+        try:
+            cap_bytes = max(0, int(configured_mib)) * MIB
+        except ValueError:
+            pass
+        else:
+            _input_buffer_budget_bytes = cap_bytes
+            return cap_bytes
+
+    memory = _system_memory_bytes()
+    if memory is None:
+        cap_bytes = DEFAULT_INPUT_BUFFER_MIB * MIB
+    else:
+        installed_bytes, available_bytes = memory
+        quarter_of_installed = installed_bytes // 4
+        if available_bytes < quarter_of_installed:
+            cap_bytes = DEFAULT_INPUT_BUFFER_MIB * MIB
+        else:
+            cap_bytes = quarter_of_installed
+    _input_buffer_budget_bytes = cap_bytes
+    return cap_bytes
+
+
+def input_buffer_budget() -> int:
+    # Entry-point startup configures this after loading .env. Keep lazy setup for
+    # library callers that use the deduplication module directly.
+    if _input_buffer_budget_bytes is None:
+        return configure_input_buffer_budget()
+    return _input_buffer_budget_bytes
 
 
 class VideoInputQueue:
     """Keep the active input and lookahead buffers within one RAM budget."""
 
     def __init__(self, worker, foreground: FileHasher, background: FileHasher,
-                 files: Sequence[str], budget: int):
+                 files: Sequence[str], budget: int, worker_count: Callable[[], int] | None = None):
         self.worker = worker
         self.foreground = foreground
         self.background = background
         self.files = files
         self.budget = budget
+        self.worker_count = worker_count or (lambda: 1)
         self.pending = deque()
         self.reserved = 0
+        self.reserved_files = 0
         self.active_size = 0
+        self.active_reserved = False
         self.metadata_start = -1
         self.sizes = {}
 
@@ -473,34 +564,47 @@ class VideoInputQueue:
                 self.sizes = {}
         return self.sizes.get(self.files[index], {})
 
-    def take(self, index: int) -> tuple[bytes, bool] | FailedPerceptuallyHashedFile | None:
-        self.reserved -= self.active_size
+    def take(self, index: int) -> tuple[bytes, bool] | Path | FailedPerceptuallyHashedFile | None:
+        if self.active_reserved:
+            self.reserved -= self.active_size
+            self.reserved_files -= 1
         self.active_size = 0
+        self.active_reserved = False
         next_index = self.pending[-1][0] + 1 if self.pending else index
-        for position in range(next_index, len(self.files)):
+        while next_index < len(self.files) and self.reserved_files < 2 * max(1, self.worker_count()):
+            position = next_index
             size = self.metadata(position).get("size")
             if not isinstance(size, int) or not 0 < size <= self.budget - self.reserved:
                 break
             work = self.worker.submit(self.background.prepare_buffer, self.files[position], size)
             self.pending.append((position, size, work))
             self.reserved += size
+            self.reserved_files += 1
+            next_index += 1
         if not self.pending:
             return None
         position, self.active_size, work = self.pending.popleft()
+        self.active_reserved = True
         assert position == index
         try:
             prepared = work.result()
         except Exception:
-            self.active_size = 0
             self.discard()
             return None
         if isinstance(prepared, FailedPerceptuallyHashedFile):
-            self.active_size = 0
             self.discard()
             return prepared
-        if prepared is None:
+        if isinstance(prepared, Path):
+            self.reserved -= self.active_size
+            self.reserved_files -= 1
             self.active_size = 0
-            self.discard()
+            self.active_reserved = False
+            return prepared
+        if prepared is None:
+            self.reserved -= self.active_size
+            self.reserved_files -= 1
+            self.active_size = 0
+            self.active_reserved = False
         return prepared
 
     def discard(self) -> None:
@@ -512,7 +616,9 @@ class VideoInputQueue:
                     pass
         self.pending.clear()
         self.active_size = 0
+        self.active_reserved = False
         self.reserved = 0
+        self.reserved_files = 0
 
 
 @dataclass
@@ -791,10 +897,13 @@ class HydrusVideoDeduplicator:
         cpu_only_queue: queue.Queue = queue.Queue()
         result_queue: queue.Queue = queue.Queue()
         nvdec_done = Event()
+        prefetch_done = Event()
         stop_workers = Event()
-        memory_budget = max(1, input_buffer_budget())
+        memory_budget = max(0, input_buffer_budget())
         memory_condition = Condition()
         reserved_bytes = 0
+        reserved_files = 0
+        worker_futures = []
         circuit_breakers = HashingCircuitBreakers()
         if self.diagnostics:
             self.diagnostics.emit("decode_balance_start", software_workers=software_workers, nvdec_workers=1,
@@ -806,7 +915,8 @@ class HydrusVideoDeduplicator:
         session_factory = getattr(self.client.client, "new_session_client", None)
         with ExitStack() as stack:
             apis = []
-            for _ in range(software_workers + 1):
+            prefetch_enabled = memory_budget > 0 and callable(session_factory)
+            for _ in range(software_workers + 1 + int(prefetch_enabled)):
                 api = session_factory() if callable(session_factory) else self.client.client
                 if api is not self.client.client and getattr(api, "session", None) is not None:
                     stack.callback(api.session.close)
@@ -818,8 +928,13 @@ class HydrusVideoDeduplicator:
             cpu_hashers = [
                 FileHasher(self.client, self.job_count, self.diagnostics, api=api,
                            circuit_breakers=circuit_breakers)
-                for api in apis[1:]
+                for api in apis[1:software_workers + 1]
             ]
+            prefetch_hasher = (
+                FileHasher(self.client, self.job_count, self.diagnostics, api=apis[-1],
+                           circuit_breakers=circuit_breakers)
+                if prefetch_enabled else None
+            )
             file_sizes = {}
             for start in range(0, len(video_hashes), 128):
                 try:
@@ -832,17 +947,26 @@ class HydrusVideoDeduplicator:
                 except (hydrus_api.HydrusAPIException, RequestException, KeyError, TypeError, ValueError):
                     pass
 
-            def reserve_input(file_hash, *, interrupt_on_cpu_only=False):
-                nonlocal reserved_bytes
+            def active_file_worker_count():
+                return max(1, sum(not future.done() for future in worker_futures))
+
+            def reserve_input(file_hash, *, interrupt_on_cpu_only=False, prefetch=False):
+                nonlocal reserved_bytes, reserved_files
                 size = file_sizes.get(file_hash)
-                size = size if isinstance(size, int) and size > 0 else memory_budget
+                size = size if isinstance(size, int) and size > 0 else max(1, memory_budget)
                 waiting_since = time.monotonic()
                 with memory_condition:
                     while not stop_workers.is_set():
                         if interrupt_on_cpu_only and not cpu_only_queue.empty():
                             return None
-                        if reserved_bytes == 0 or (size <= memory_budget and reserved_bytes + size <= memory_budget):
+                        file_limit = 2 * active_file_worker_count()
+                        count_available = reserved_files < file_limit
+                        bytes_available = reserved_bytes == 0 or (
+                            size <= memory_budget and reserved_bytes + size <= memory_budget
+                        )
+                        if count_available and bytes_available:
                             reserved_bytes += size
+                            reserved_files += 1
                             reserved_total = reserved_bytes
                             break
                         memory_condition.wait(timeout=0.1)
@@ -852,12 +976,15 @@ class HydrusVideoDeduplicator:
                     self.diagnostics.emit(
                         "decode_balance_input_reservation",
                         file_hash=file_hash,
-                        input_source="hydrus_http",
+                        input_source="prefetch_buffer" if prefetch else "hydrus_http",
                         input_size_bytes=file_sizes.get(file_hash),
                         reservation_bytes=size,
                         reserved_total_bytes=reserved_total,
                         memory_budget_bytes=memory_budget,
                         wait_seconds=time.monotonic() - waiting_since,
+                        prefetch=prefetch,
+                        buffered_files=reserved_files,
+                        file_limit=2 * active_file_worker_count(),
                     )
                 return size
 
@@ -891,15 +1018,71 @@ class HydrusVideoDeduplicator:
                 return source_file, source, held_bytes
 
             def release_input(size):
-                nonlocal reserved_bytes
-                if size is None:
+                nonlocal reserved_bytes, reserved_files
+                if size is None or size <= 0:
                     return
                 with memory_condition:
                     reserved_bytes = max(0, reserved_bytes - size)
+                    reserved_files = max(0, reserved_files - 1)
                     memory_condition.notify_all()
 
-            for index, file_hash in enumerate(video_hashes):
-                task_queue.put((index, file_hash, None, None, False, None))
+            def record_prefetch(index, file_hash, size, held_bytes, prefetched, decision):
+                if self.diagnostics:
+                    self.diagnostics.emit(
+                        "decode_balance_input_prefetch", index=index, file_hash=file_hash,
+                        input_size_bytes=size, reservation_bytes=held_bytes or 0,
+                        prefetched=prefetched, decision=decision,
+                        buffered_bytes=reserved_bytes, buffered_files=reserved_files,
+                        file_limit=2 * active_file_worker_count(), budget_bytes=memory_budget,
+                    )
+
+            def run_input_prefetcher():
+                try:
+                    for index, file_hash in enumerate(video_hashes):
+                        if stop_workers.is_set():
+                            break
+                        size = file_sizes.get(file_hash)
+                        if not prefetch_enabled:
+                            record_prefetch(index, file_hash, size, 0, False, "prefetch_unavailable_direct")
+                            task_queue.put((index, file_hash, None, None, False, None))
+                            continue
+                        if not isinstance(size, int) or size <= 0:
+                            record_prefetch(index, file_hash, size, 0, False, "unknown_size_direct")
+                            task_queue.put((index, file_hash, None, None, False, None))
+                            continue
+                        if size > memory_budget:
+                            record_prefetch(index, file_hash, size, 0, False, "over_byte_budget_direct")
+                            task_queue.put((index, file_hash, None, None, False, None))
+                            continue
+                        local_path = prefetch_hasher._local_file_path(file_hash)
+                        if local_path is not None:
+                            record_prefetch(index, file_hash, size, 0, False, "local_path_direct")
+                            task_queue.put((index, file_hash, local_path, "local_path", False, 0))
+                            continue
+                        held_bytes = reserve_input(file_hash, prefetch=True)
+                        if held_bytes is None:
+                            break
+                        try:
+                            prepared = prefetch_hasher.prepare_buffer(
+                                file_hash, size, allow_local_path=False
+                            )
+                        except Exception:
+                            prepared = None
+                        if isinstance(prepared, FailedPerceptuallyHashedFile):
+                            release_input(held_bytes)
+                            record_prefetch(index, file_hash, size, 0, False, "prefetch_failed")
+                            task_queue.put((index, file_hash, prepared, "hydrus_http", False, 0))
+                        elif prepared is None:
+                            release_input(held_bytes)
+                            record_prefetch(index, file_hash, size, 0, False, "prefetch_failed_direct")
+                            task_queue.put((index, file_hash, None, None, False, None))
+                        else:
+                            content, local = prepared
+                            record_prefetch(index, file_hash, size, held_bytes, True, "prefetched")
+                            task_queue.put((index, file_hash, content,
+                                            "local_path" if local else "hydrus_http", False, held_bytes))
+                finally:
+                    prefetch_done.set()
 
             def run_nvdec_worker():
                 try:
@@ -908,9 +1091,11 @@ class HydrusVideoDeduplicator:
                             stop_workers.set()
                             break
                         try:
-                            task = task_queue.get_nowait()
+                            task = task_queue.get(timeout=0.05)
                         except queue.Empty:
-                            break
+                            if prefetch_done.is_set():
+                                break
+                            continue
                         if task is None:
                             continue
                         index, file_hash, source_file, source, _forced_cpu, held_bytes = task
@@ -934,13 +1119,14 @@ class HydrusVideoDeduplicator:
                                     cpu_only_queue.put((index, file_hash, source_file, source, True, held_bytes))
                                     handed_to_cpu = True
                                     continue
-                                if self.diagnostics:
-                                    self.diagnostics.emit("decode_balance_route", file_hash=file_hash,
-                                                          route="nvdec", reason=None, stream=stream_profile)
-                                with self.diagnostics.operation("video_fetch_and_hash", file_hash=file_hash) if self.diagnostics else nullcontext():
-                                    result = nvdec_hasher._hash_resolved_input(
-                                        file_hash, source_file, source, "nvdec"
-                                    )
+                                else:
+                                    if self.diagnostics:
+                                        self.diagnostics.emit("decode_balance_route", file_hash=file_hash,
+                                                              route="nvdec", reason=None, stream=stream_profile)
+                                    with self.diagnostics.operation("video_fetch_and_hash", file_hash=file_hash) if self.diagnostics else nullcontext():
+                                        result = nvdec_hasher._hash_resolved_input(
+                                            file_hash, source_file, source, "nvdec"
+                                        )
                         except Exception as exc:
                             result = FailedPerceptuallyHashedFile(file_hash, exc)
                         finally:
@@ -972,7 +1158,7 @@ class HydrusVideoDeduplicator:
                         try:
                             task = task_queue.get(timeout=0.05)
                         except queue.Empty:
-                            if nvdec_done.is_set() and cpu_only_queue.empty() and task_queue.empty():
+                            if prefetch_done.is_set() and nvdec_done.is_set() and cpu_only_queue.empty() and task_queue.empty():
                                 return
                             continue
                     if task is None:
@@ -1021,12 +1207,14 @@ class HydrusVideoDeduplicator:
 
             nvdec_future = None
             cpu_futures = []
-            with ThreadPoolExecutor(max_workers=software_workers + 1, thread_name_prefix="hvd-decode-balance") as pool:
+            with ThreadPoolExecutor(max_workers=software_workers + 2, thread_name_prefix="hvd-decode-balance") as pool:
                 nvdec_future = pool.submit(run_nvdec_worker)
                 cpu_futures = [
                     pool.submit(run_cpu_worker, index, hasher)
                     for index, hasher in enumerate(cpu_hashers)
                 ]
+                worker_futures.extend([nvdec_future, *cpu_futures])
+                prefetch_future = pool.submit(run_input_prefetcher)
                 try:
                     with tqdm(total=len(video_hashes), desc="Perceptually hashing files (CPU + NVDEC)",
                               dynamic_ncols=True, unit="file", colour="BLUE") as pbar:
@@ -1051,6 +1239,7 @@ class HydrusVideoDeduplicator:
                                         nvdec_future.result()
                                         for future in cpu_futures:
                                             future.result()
+                                        prefetch_future.result()
                                         raise RuntimeError(
                                             f"Decode workers produced {pbar.n} results for "
                                             f"{len(video_hashes)} input files."
@@ -1093,6 +1282,10 @@ class HydrusVideoDeduplicator:
                         if self.diagnostics:
                             self.diagnostics.emit("decode_balance_coordinator_finished", results=pbar.n,
                                                   expected=len(video_hashes), stopped=stop_workers.is_set())
+                    prefetch_future.result()
+                    nvdec_future.result()
+                    for future in cpu_futures:
+                        future.result()
                 except KeyboardInterrupt:
                     stop_workers.set()
                     raise

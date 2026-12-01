@@ -26,7 +26,7 @@ from hydrusvideodeduplicator.client import (
 from hydrusvideodeduplicator.config import Config
 from hydrusvideodeduplicator.db import DedupeDB
 from hydrusvideodeduplicator.db_lock import DatabaseBusyError
-from hydrusvideodeduplicator.dedup import HydrusVideoDeduplicator
+from hydrusvideodeduplicator.dedup import HydrusVideoDeduplicator, configure_input_buffer_budget
 from hydrusvideodeduplicator.dedup_util import print_and_log
 from hydrusvideodeduplicator.frame_index_search import (
     FrameIndexError,
@@ -53,6 +53,7 @@ Parameters:
 """
 
 loaded_dotenv = load_dotenv()
+configure_input_buffer_budget()
 config = Config.load_from_env()
 
 
