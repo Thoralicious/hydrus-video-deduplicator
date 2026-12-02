@@ -71,7 +71,11 @@ def test_sequential_prefetch_respects_byte_and_dynamic_file_count_limits():
     background = FakeHasher(sizes)
     workers = [1]
     queue = dedup.VideoInputQueue(
-        InlineExecutor(), foreground, background, files, budget=64,
+        InlineExecutor(),
+        foreground,
+        background,
+        files,
+        budget=64,
         worker_count=lambda: workers[0],
     )
 
@@ -94,7 +98,11 @@ def test_sequential_prefetch_respects_byte_and_dynamic_file_count_limits():
 
     byte_limited_background = FakeHasher(sizes)
     byte_limited = dedup.VideoInputQueue(
-        InlineExecutor(), foreground, byte_limited_background, files, budget=15,
+        InlineExecutor(),
+        foreground,
+        byte_limited_background,
+        files,
+        budget=15,
         worker_count=lambda: 2,
     )
     byte_limited.take(0)
@@ -240,7 +248,8 @@ def test_balanced_path_uses_local_files_directly_without_prefetch(monkeypatch):
     monkeypatch.setattr(dedup.FileHasher, "prepare_buffer", prepare)
     monkeypatch.setattr(dedup.FileHasher, "_hash_resolved_input", hash_path)
     monkeypatch.setattr(
-        dedup.Vpdq, "gpu_resident_route_decision",
+        dedup.Vpdq,
+        "gpu_resident_route_decision",
         lambda _path: ("nvdec", None, {"codec": "h264"}),
     )
     monkeypatch.setenv("HVD_NVDEC", "1")

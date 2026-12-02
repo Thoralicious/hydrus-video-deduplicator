@@ -117,8 +117,11 @@ class Vpdq:
 
     @staticmethod
     def frame_extract_pyav(
-        video_source: Path | bytes, stats: VideoHashStats | None = None, *,
-        hwaccel: HWAccel | None = None, device_frames: bool = False,
+        video_source: Path | bytes,
+        stats: VideoHashStats | None = None,
+        *,
+        hwaccel: HWAccel | None = None,
+        device_frames: bool = False,
     ) -> Generator[av.VideoFrame, None, None]:
         """Extract frames from video"""
         hardware_options = {"hwaccel": hwaccel} if hwaccel is not None else {}
@@ -207,11 +210,15 @@ class Vpdq:
                         last_frame_timestamp = frame_timestamp
 
                     if should_sample:
-                        sampled_frame = frame if device_frames else frame.reformat(
-                            width=DOWNSCALE_DIMENSIONS,
-                            height=DOWNSCALE_DIMENSIONS,
-                            format="rgb24",
-                            interpolation=av.video.reformatter.Interpolation.POINT,
+                        sampled_frame = (
+                            frame
+                            if device_frames
+                            else frame.reformat(
+                                width=DOWNSCALE_DIMENSIONS,
+                                height=DOWNSCALE_DIMENSIONS,
+                                format="rgb24",
+                                interpolation=av.video.reformatter.Interpolation.POINT,
+                            )
                         )
                         if stats is not None:
                             stats.sampled_frames += 1
@@ -262,8 +269,11 @@ class Vpdq:
                     if reason:
                         raise _NvdecError(reason)
             hwaccel = HWAccel(
-                "cuda", device="0", options={"primary_ctx": "1"},
-                allow_software_fallback=False, is_hw_owned=True,
+                "cuda",
+                device="0",
+                options={"primary_ctx": "1"},
+                allow_software_fallback=False,
+                is_hw_owned=True,
             )
         except (ImportError, TypeError) as exc:
             raise _NvdecError("This PyAV build does not support device-owned CUDA frames") from exc
@@ -274,9 +284,7 @@ class Vpdq:
             raise
         except (av.error.FFmpegError, RuntimeError) as exc:
             errno = getattr(exc, "errno", None)
-            raise _NvdecError(
-                f"NVDEC decode failed ({type(exc).__name__}, errno={errno}): {exc}"
-            ) from exc
+            raise _NvdecError(f"NVDEC decode failed ({type(exc).__name__}, errno={errno}): {exc}") from exc
 
     @staticmethod
     def gpu_resident_incompatibility(video: Path | str | bytes) -> str | None:
@@ -311,9 +319,7 @@ class Vpdq:
                     "codec": codec_context.name,
                     "width": codec_context.width,
                     "height": codec_context.height,
-                    "pixel_format": (
-                        codec_context.format.name if codec_context.format is not None else None
-                    ),
+                    "pixel_format": (codec_context.format.name if codec_context.format is not None else None),
                     "codec_profile": getattr(codec_context, "profile", None),
                     "codec_level": getattr(codec_context, "level", None),
                     "bits_per_raw_sample": getattr(codec_context, "bits_per_raw_sample", None),
@@ -351,9 +357,16 @@ class Vpdq:
                     try:
                         gpu_hashes.append(
                             vpdq.hash_nv12_cuda(
-                                y.buffer_ptr, uv.buffer_ptr, y.line_size, uv.line_size,
-                                frame.width, frame.height, frame.colorspace, frame.color_range == 2,
-                                frame.chroma_location, str(CUDA_KERNEL_PATH),
+                                y.buffer_ptr,
+                                uv.buffer_ptr,
+                                y.line_size,
+                                uv.line_size,
+                                frame.width,
+                                frame.height,
+                                frame.colorspace,
+                                frame.color_range == 2,
+                                frame.chroma_location,
+                                str(CUDA_KERNEL_PATH),
                             )
                         )
                     except (RuntimeError, ValueError) as exc:
@@ -450,7 +463,9 @@ class Vpdq:
                         raise _NvdecError("CUDA kernels are unavailable for GPU resident hashing")
                     return Vpdq._hash_sampled_frames(
                         Vpdq._frame_extract_nvdec(video, stats, gpu_resident=gpu_resident),
-                        num_threads, stats, gpu_mode,
+                        num_threads,
+                        stats,
+                        gpu_mode,
                     )
                 except _NvdecError as exc:
                     if use_nvdec is True:

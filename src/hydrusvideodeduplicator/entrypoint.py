@@ -86,8 +86,15 @@ def prepare_test_database(directory: Path, mode: TestRunMode) -> Path:
     if mode is TestRunMode.TEMP and not source.is_file():
         raise typer.BadParameter("--test-run temp requires an existing videohashes.sqlite database.")
     state = state_path_for(target)
-    for path in (target, Path(str(target) + "-wal"), Path(str(target) + "-shm"), temporary,
-                 state, Path(str(state) + "-wal"), Path(str(state) + "-shm")):
+    for path in (
+        target,
+        Path(str(target) + "-wal"),
+        Path(str(target) + "-shm"),
+        temporary,
+        state,
+        Path(str(state) + "-wal"),
+        Path(str(state) + "-shm"),
+    ):
         path.unlink(missing_ok=True)
 
     if mode is TestRunMode.TEMP:
@@ -131,9 +138,7 @@ def main(
     ] = config.requests_ca_bundle,
     clear_search_cache: Annotated[
         Optional[bool],
-        typer.Option(
-            help="Clear EFI query progress, pending matches, and submission history before running again."
-        ),
+        typer.Option(help="Clear EFI query progress, pending matches, and submission history before running again."),
     ] = False,
     failed_page_name: Annotated[
         Optional[str], typer.Option(help="The name of the Hydrus page to add failed files to.")
@@ -163,7 +168,7 @@ def main(
         Optional[str],
         typer.Option(
             help="Submit duplicate relationships to Hydrus: true or false. "
-                 "Defaults to true normally and false in test runs."
+            "Defaults to true normally and false in test runs."
         ),
     ] = None,
     test_run: Annotated[
@@ -282,10 +287,7 @@ def main(
     try:
         with ExitStack() as cleanup:
             cleanup.enter_context(database_lock(dedup_database_dir / "videohashes.sqlite"))
-            if (
-                test_run is not TestRunMode.NEW
-                or (dedup_database_dir / DedupeDB.CONVERSION_RECEIPT_FILENAME).exists()
-            ):
+            if test_run is not TestRunMode.NEW or (dedup_database_dir / DedupeDB.CONVERSION_RECEIPT_FILENAME).exists():
                 require_current_efi_database(dedup_database_dir / "videohashes.sqlite")
             DedupeDB.set_db_dir(dedup_database_dir)
             log_directory = log_path if log_path is not None else dedup_database_dir / "logs"
@@ -308,7 +310,8 @@ def main(
             )
             if diagnostics is not None:
                 print(
-                    "Diagnostics enabled: " + ",".join(sorted(diagnostic_groups))
+                    "Diagnostics enabled: "
+                    + ",".join(sorted(diagnostic_groups))
                     + (f"; trace event cap {trace}" if trace is not None else "; detailed trace disabled")
                 )
                 atexit.register(diagnostics.close)
@@ -434,8 +437,14 @@ def main(
                     report_path = log_directory / "pairs.json"
                     rows = []
                     for (file_a, file_b), (score_a_to_b, score_b_to_a) in sorted(deduper.test_run_pairs.items()):
-                        rows.append({"file_a": file_a, "file_b": file_b,
-                                     "score_a_to_b": score_a_to_b, "score_b_to_a": score_b_to_a})
+                        rows.append(
+                            {
+                                "file_a": file_a,
+                                "file_b": file_b,
+                                "score_a_to_b": score_a_to_b,
+                                "score_b_to_a": score_b_to_a,
+                            }
+                        )
                     report_path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
 
             return num_similar_pairs

@@ -63,16 +63,22 @@ def test_gpu_resident_frame_hash_parity(cuda_kernel_path, matrix, full_range, lo
     from av.codec.hwaccel import HWAccel
 
     video = make_video(matrix, full_range, location)
-    hwaccel = HWAccel("cuda", device="0", options={"primary_ctx": "1"},
-                      is_hw_owned=True, allow_software_fallback=False)
+    hwaccel = HWAccel("cuda", device="0", options={"primary_ctx": "1"}, is_hw_owned=True, allow_software_fallback=False)
     with av.open(io.BytesIO(video), hwaccel=hwaccel) as container:
         count = 0
         for frame in container.decode(video=0):
             y, uv = frame.planes
             actual = _native.hash_nv12_cuda(
-                y.buffer_ptr, uv.buffer_ptr, y.line_size, uv.line_size,
-                frame.width, frame.height, frame.colorspace, frame.color_range == 2,
-                frame.chroma_location, cuda_kernel_path,
+                y.buffer_ptr,
+                uv.buffer_ptr,
+                y.line_size,
+                uv.line_size,
+                frame.width,
+                frame.height,
+                frame.colorspace,
+                frame.color_range == 2,
+                frame.chroma_location,
+                cuda_kernel_path,
             )
             rgb = frame.reformat(width=512, height=512, format="rgb24", interpolation="POINT")
             expected = _native.hash_frames_cuda([bytes(rgb.planes[0])], cuda_kernel_path)[0]
@@ -84,8 +90,7 @@ def test_gpu_resident_frame_hash_parity(cuda_kernel_path, matrix, full_range, lo
 def test_gpu_resident_video_hash_parity(cuda_kernel_path):
     video = make_video(1, False, 2)
     stats = []
-    actual = Vpdq.computeHash(video, use_gpu=True, use_nvdec=True, gpu_resident=True,
-                             diagnostics_callback=stats.append)
+    actual = Vpdq.computeHash(video, use_gpu=True, use_nvdec=True, gpu_resident=True, diagnostics_callback=stats.append)
     expected = Vpdq.computeHash(video, use_gpu=False, use_nvdec=False, gpu_resident=False)
     assert actual.bytes == expected.bytes
     assert stats[0].decode_backend == "nvdec"

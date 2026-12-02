@@ -32,9 +32,7 @@ class _FakeContainer:
         ("mpeg4", 640, 480, "software", "CPU preferred by policy for MPEG-4 Part 2"),
     ],
 )
-def test_codec_resolution_route_policy(
-    monkeypatch, codec, width, height, expected_route, expected_reason
-):
+def test_codec_resolution_route_policy(monkeypatch, codec, width, height, expected_route, expected_reason):
     context = SimpleNamespace(
         name=codec,
         width=width,

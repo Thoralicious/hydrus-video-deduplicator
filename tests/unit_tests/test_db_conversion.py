@@ -15,16 +15,22 @@ from hydrusvideodeduplicator.db import DedupeDB
 from hydrusvideodeduplicator.db_lock import DatabaseBusyError, database_lock
 from hydrusvideodeduplicator.frame_index_state import FrameSearchState, state_path_for
 from tests.unit_tests.test_legacy_efi_compatibility import (
-    BASE, EXPECTED_HASHES, create_legacy_database, mock_client, run_cli,
+    BASE,
+    EXPECTED_HASHES,
+    create_legacy_database,
+    mock_client,
+    run_cli,
 )
 
 
 def effective_hashes(path):
     with closing(sqlite3.connect(path)) as connection:
-        hashes = dict(connection.execute("""
+        hashes = dict(
+            connection.execute("""
             SELECT f.file_hash,p.phash FROM files f JOIN shape_perceptual_hash_map m USING(hash_id)
             JOIN shape_perceptual_hashes p USING(phash_id)
-        """))
+        """)
+        )
         hashes.update(connection.execute("SELECT file_hash,phash FROM phashed_file_queue"))
     return hashes
 
@@ -108,8 +114,13 @@ def test_conversion_preserves_hashes_and_original_backup(tmp_path, monkeypatch, 
         assert connection.execute("PRAGMA application_id").fetchone()[0] == DedupeDB.EFI_APPLICATION_ID
         assert connection.execute("PRAGMA user_version").fetchone()[0] == DedupeDB.EFI_SCHEMA_VERSION
         tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        assert tables == {"version", "files", "shape_perceptual_hashes", "shape_perceptual_hash_map",
-                          "phashed_file_queue"}
+        assert tables == {
+            "version",
+            "files",
+            "shape_perceptual_hashes",
+            "shape_perceptual_hash_map",
+            "phashed_file_queue",
+        }
     mock_client(monkeypatch)
     assert run_cli(tmp_path) == 6
 
@@ -182,8 +193,9 @@ def test_move_failure_restores_source(tmp_path, monkeypatch, failure):
     rename = Path.rename
 
     def fail_once(path, target):
-        if ((failure == "state_move" and path == state)
-                or (failure == "publication" and path.parent.name.startswith(".db-convert-"))):
+        if (failure == "state_move" and path == state) or (
+            failure == "publication" and path.parent.name.startswith(".db-convert-")
+        ):
             raise OSError("Simulated move failure")
         return rename(path, target)
 
@@ -201,9 +213,14 @@ def test_conversion_recovers_an_interrupted_move(tmp_path):
     saved = tmp_path / "db_backup" / "interrupted"
     saved.mkdir(parents=True)
     database.rename(saved / database.name)
-    (tmp_path / ".db-convert.json").write_text(json.dumps({
-        "backup_directory": "db_backup/interrupted", "files": [database.name],
-    }))
+    (tmp_path / ".db-convert.json").write_text(
+        json.dumps(
+            {
+                "backup_directory": "db_backup/interrupted",
+                "files": [database.name],
+            }
+        )
+    )
 
     result = db_conversion.convert_database(database)
 
@@ -215,14 +232,22 @@ def test_conversion_recovers_an_interrupted_move(tmp_path):
 def test_conversion_preserves_committed_wal_data(tmp_path):
     database = tmp_path / "videohashes.sqlite"
     create_legacy_database(database, __about__.__version__)
-    subprocess.run([sys.executable, "-c", """
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
 import os, sqlite3, sys
 connection = sqlite3.connect(sys.argv[1])
 connection.execute('PRAGMA journal_mode=WAL')
 connection.execute('INSERT INTO phashed_file_queue VALUES (?,?)', ('7'*64, bytes(range(32))))
 connection.commit()
 os._exit(0)
-""", str(database)], check=True)
+""",
+            str(database),
+        ],
+        check=True,
+    )
     assert Path(str(database) + "-wal").exists()
 
     result = db_conversion.convert_database(database)
@@ -230,8 +255,9 @@ os._exit(0)
     assert result.files == len(EXPECTED_HASHES) + 1
     assert effective_hashes(database) == {**EXPECTED_HASHES, "7" * 64: BASE}
     with closing(sqlite3.connect(result.backup)) as connection:
-        assert connection.execute("SELECT phash FROM phashed_file_queue WHERE file_hash=?",
-                                  ("7" * 64,)).fetchone() == (BASE,)
+        assert connection.execute("SELECT phash FROM phashed_file_queue WHERE file_hash=?", ("7" * 64,)).fetchone() == (
+            BASE,
+        )
 
 
 @pytest.mark.parametrize("kind", ["missing", "unknown", "newer", "newer_efi"])
@@ -274,10 +300,14 @@ def test_recovery_recognizes_a_published_database(tmp_path):
     converted = db_conversion.convert_database(database)
     original = database.read_bytes()
     receipt = tmp_path / ".db-convert.json"
-    receipt.write_text(json.dumps({
-        "backup_directory": str(converted.backup.parent.relative_to(tmp_path)),
-        "files": [database.name],
-    }))
+    receipt.write_text(
+        json.dumps(
+            {
+                "backup_directory": str(converted.backup.parent.relative_to(tmp_path)),
+                "files": [database.name],
+            }
+        )
+    )
 
     repeated = db_conversion.convert_database(database)
 
@@ -306,7 +336,11 @@ def test_normal_startup_preserves_an_interrupted_conversion(tmp_path, monkeypatc
 def test_offline_conversion_runs_with_vptree_imports_blocked(tmp_path, version):
     database = tmp_path / "videohashes.sqlite"
     create_legacy_database(database, version)
-    result = subprocess.run([sys.executable, "-c", """
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
 from pathlib import Path
 import sys
 
@@ -319,7 +353,13 @@ sys.meta_path.insert(0, BlockVpTree())
 from hydrusvideodeduplicator.entrypoint import main
 assert main(db_convert=True, dedup_database_dir=Path(sys.argv[1])) == 0
 assert 'hydrusvideodeduplicator.db.vptree' not in sys.modules
-""", str(tmp_path)], text=True, capture_output=True, timeout=30)
+""",
+            str(tmp_path),
+        ],
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert effective_hashes(database) == EXPECTED_HASHES

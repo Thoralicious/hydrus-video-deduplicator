@@ -68,8 +68,10 @@ def test_reset_preserves_inventory_and_only_clears_requested_state(database, que
             state.finish_query(context, list(digests), digests, 50)
             state.acknowledge(context, "a" * 64, "b" * 64, digests)
             state.record_pending(context, "a" * 64, "c" * 64, digests, 75)
-        before = {table: state.connection.execute(f"SELECT * FROM {table}").fetchall()
-                  for table in ("metadata", "inventory", "inventory_changes", "submitted", "pending")}
+        before = {
+            table: state.connection.execute(f"SELECT * FROM {table}").fetchall()
+            for table in ("metadata", "inventory", "inventory_changes", "submitted", "pending")
+        }
     original_hashes = path.read_bytes()
 
     with database_lock(path):
@@ -282,6 +284,7 @@ def test_incremental_interruption_preserves_pending_files_and_acknowledged_pairs
     submit = Mock()
     should_skip = None
     if interruption == "skip":
+
         def should_skip():
             return submit.call_count >= 1
     else:
@@ -294,8 +297,10 @@ def test_incremental_interruption_preserves_pending_files_and_acknowledged_pairs
     assert interrupted["submitted_pairs"] == 1
     with closing(FrameSearchState(state_path_for(database.db_dir / database.db_name))) as state:
         assert new_file not in state.completed_at("test-client", 90)
-        assert all(generation < state.inventory_generation
-                   for generation in state.completion_generations("test-client", 90).values())
+        assert all(
+            generation < state.inventory_generation
+            for generation in state.completion_generations("test-client", 90).values()
+        )
     submitted_before_retry = [frozenset(call.args) for call in submit.call_args_list[:1]]
     submit.reset_mock(side_effect=True)
 
@@ -357,8 +362,7 @@ def test_efi_pipeline_searches_new_hashes_directly_from_pending_queue(database, 
     assert database.execute("SELECT COUNT(*) FROM phashed_file_queue").fetchone()[0] == len(files)
     assert database.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 0
     tables = {row[0] for row in database.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    assert tables == {"version", "files", "shape_perceptual_hashes", "shape_perceptual_hash_map",
-                      "phashed_file_queue"}
+    assert tables == {"version", "files", "shape_perceptual_hashes", "shape_perceptual_hash_map", "phashed_file_queue"}
 
 
 def test_gui_starts_with_efi_database_and_efi_reset_controls(tmp_path):
@@ -447,8 +451,11 @@ finally:
     environment = dict(os.environ, QT_QPA_PLATFORM="offscreen")
 
     result = subprocess.run(
-        [os.sys.executable, "-c", script, str(tmp_path)], env=environment,
-        text=True, capture_output=True, timeout=30,
+        [os.sys.executable, "-c", script, str(tmp_path)],
+        env=environment,
+        text=True,
+        capture_output=True,
+        timeout=30,
     )
 
     assert result.returncode == 0, result.stdout + result.stderr
@@ -544,8 +551,10 @@ def test_busy_cli_preserves_search_state(database, monkeypatch):
 
     with database_lock(path), pytest.raises(typer.Exit) as failure:
         entrypoint.main(
-            api_key="review-dummy", dedup_database_dir=database.db_dir,
-            frame_index_workers=1, clear_search_cache=True,
+            api_key="review-dummy",
+            dedup_database_dir=database.db_dir,
+            frame_index_workers=1,
+            clear_search_cache=True,
         )
 
     assert failure.value.exit_code == 1
@@ -569,7 +578,10 @@ def test_busy_cli_preserves_test_database_and_report(database, monkeypatch, mode
 
     with database_lock(root / database.db_name), pytest.raises(typer.Exit) as failure:
         entrypoint.main(
-            api_key="review-dummy", dedup_database_dir=root, test_run=mode, frame_index_workers=1,
+            api_key="review-dummy",
+            dedup_database_dir=root,
+            test_run=mode,
+            frame_index_workers=1,
         )
 
     assert failure.value.exit_code == 1
@@ -592,10 +604,15 @@ def test_cli_holds_lock_through_reset_and_deduplication(database, monkeypatch):
         return 0
 
     monkeypatch.setattr(HydrusVideoDeduplicator, "_deduplicate", deduplicate)
-    assert entrypoint.main(
-        api_key="review-dummy", dedup_database_dir=database.db_dir,
-        clear_search_cache=True, frame_index_workers=1,
-    ) == 0
+    assert (
+        entrypoint.main(
+            api_key="review-dummy",
+            dedup_database_dir=database.db_dir,
+            clear_search_cache=True,
+            frame_index_workers=1,
+        )
+        == 0
+    )
     with database_lock(path):
         pass
 

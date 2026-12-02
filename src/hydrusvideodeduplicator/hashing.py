@@ -28,8 +28,12 @@ def compute_phash(
     Returns the perceptual hash of the video.
     """
     phash = Vpdq.computeHash(
-        video, num_threads, diagnostics_callback=diagnostics_callback,
-        use_gpu=use_gpu, use_nvdec=use_nvdec, gpu_resident=gpu_resident,
+        video,
+        num_threads,
+        diagnostics_callback=diagnostics_callback,
+        use_gpu=use_gpu,
+        use_nvdec=use_nvdec,
+        gpu_resident=gpu_resident,
     )
     return phash
 

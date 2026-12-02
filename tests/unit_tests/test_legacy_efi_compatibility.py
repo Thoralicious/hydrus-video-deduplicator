@@ -25,10 +25,12 @@ EXPECTED_HASHES = {
 
 
 def old_hash(packed, frame_number=0):
-    return json.dumps([
-        f"{packed[offset:offset + 32][::-1].hex()},80,{frame_number + offset // 32}"
-        for offset in range(0, len(packed), 32)
-    ])
+    return json.dumps(
+        [
+            f"{packed[offset : offset + 32][::-1].hex()},80,{frame_number + offset // 32}"
+            for offset in range(0, len(packed), 32)
+        ]
+    )
 
 
 def create_legacy_database(path, version):
@@ -55,8 +57,9 @@ def create_legacy_database(path, version):
                     PRIMARY KEY(file_hash,phash));
             """)
             uses_json = version in {"0.7.0", "0.9.0"}
-            connection.execute("INSERT INTO shape_perceptual_hashes VALUES (1,?)",
-                               (old_hash(BASE) if uses_json else BASE,))
+            connection.execute(
+                "INSERT INTO shape_perceptual_hashes VALUES (1,?)", (old_hash(BASE) if uses_json else BASE,)
+            )
             if uses_json:
                 # Different frame metadata collapses to collection 1 on conversion.
                 connection.execute("INSERT INTO shape_perceptual_hashes VALUES (2,?)", (old_hash(BASE, 10),))
@@ -67,12 +70,14 @@ def create_legacy_database(path, version):
                 connection.execute("INSERT INTO files VALUES (?,?)", (hash_id, file_hash))
                 connection.execute("INSERT INTO shape_perceptual_hash_map VALUES (?,?)", (phash_id, hash_id))
                 connection.execute("INSERT INTO shape_search_cache VALUES (?,101)", (hash_id,))
-            for phash_id, in connection.execute("SELECT phash_id FROM shape_perceptual_hashes").fetchall():
+            for (phash_id,) in connection.execute("SELECT phash_id FROM shape_perceptual_hashes").fetchall():
                 connection.execute("INSERT INTO shape_vptree VALUES (?,NULL,0,NULL,0,NULL,0)", (phash_id,))
             for file_hash in ("b" * 64, "e" * 64, "f" * 64):
                 packed = EXPECTED_HASHES[file_hash]
-                connection.execute("INSERT INTO phashed_file_queue VALUES (?,?)",
-                                   (file_hash, old_hash(packed) if uses_json else packed))
+                connection.execute(
+                    "INSERT INTO phashed_file_queue VALUES (?,?)",
+                    (file_hash, old_hash(packed) if uses_json else packed),
+                )
         connection.commit()
 
 
@@ -89,9 +94,14 @@ def mock_client(monkeypatch):
 
 def run_cli(directory):
     return entrypoint.main(
-        api_key="compatibility-test", dedup_database_dir=directory,
-        test_run=entrypoint.TestRunMode.SAVE, submit_results="false",
-        skip=entrypoint.SkipStage.HASH, threshold=50, frame_index_workers=1, verbose=True,
+        api_key="compatibility-test",
+        dedup_database_dir=directory,
+        test_run=entrypoint.TestRunMode.SAVE,
+        submit_results="false",
+        skip=entrypoint.SkipStage.HASH,
+        threshold=50,
+        frame_index_workers=1,
+        verbose=True,
     )
 
 
@@ -122,16 +132,21 @@ def test_converted_legacy_database_searches_without_rehashing(tmp_path, monkeypa
     assert observed == expected
     with closing(sqlite3.connect(path)) as connection:
         assert connection.execute("SELECT version FROM version").fetchall() == [(__about__.__version__,)]
-        effective_hashes = dict(connection.execute("""
+        effective_hashes = dict(
+            connection.execute("""
             SELECT f.file_hash,p.phash FROM files f JOIN shape_perceptual_hash_map m USING(hash_id)
             JOIN shape_perceptual_hashes p USING(phash_id)
-        """))
+        """)
+        )
         effective_hashes.update(connection.execute("SELECT file_hash,phash FROM phashed_file_queue"))
         assert effective_hashes == EXPECTED_HASHES
-        assert connection.execute("""
+        assert (
+            connection.execute("""
             SELECT COUNT(*) FROM shape_perceptual_hash_map m
             LEFT JOIN shape_perceptual_hashes p USING(phash_id) WHERE p.phash_id IS NULL
-        """).fetchone()[0] == 0
+        """).fetchone()[0]
+            == 0
+        )
         assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
 
     assert run_cli(tmp_path) == pair_count

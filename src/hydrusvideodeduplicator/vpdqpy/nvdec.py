@@ -9,13 +9,22 @@ from functools import lru_cache
 
 class _DecodeCaps(ctypes.Structure):
     _fields_ = [
-        ("codec", ctypes.c_int), ("chroma", ctypes.c_int), ("depth_minus_8", ctypes.c_uint),
-        ("reserved1", ctypes.c_uint * 3), ("supported", ctypes.c_ubyte),
-        ("engine_count", ctypes.c_ubyte), ("output_mask", ctypes.c_ushort),
-        ("max_width", ctypes.c_uint), ("max_height", ctypes.c_uint), ("max_macroblocks", ctypes.c_uint),
-        ("min_width", ctypes.c_ushort), ("min_height", ctypes.c_ushort),
-        ("histogram_supported", ctypes.c_ubyte), ("counter_depth", ctypes.c_ubyte),
-        ("histogram_bins", ctypes.c_ushort), ("reserved", ctypes.c_uint * 10),
+        ("codec", ctypes.c_int),
+        ("chroma", ctypes.c_int),
+        ("depth_minus_8", ctypes.c_uint),
+        ("reserved1", ctypes.c_uint * 3),
+        ("supported", ctypes.c_ubyte),
+        ("engine_count", ctypes.c_ubyte),
+        ("output_mask", ctypes.c_ushort),
+        ("max_width", ctypes.c_uint),
+        ("max_height", ctypes.c_uint),
+        ("max_macroblocks", ctypes.c_uint),
+        ("min_width", ctypes.c_ushort),
+        ("min_height", ctypes.c_ushort),
+        ("histogram_supported", ctypes.c_ubyte),
+        ("counter_depth", ctypes.c_ubyte),
+        ("histogram_bins", ctypes.c_ushort),
+        ("reserved", ctypes.c_uint * 10),
     ]
 
 
@@ -50,8 +59,17 @@ def _capabilities(codec: int) -> tuple[int, int, int, int, int]:
 
 def check_stream(codec_context) -> str | None:
     # The first GPU preprocessing implementation handles 8-bit 4:2:0 only.
-    codecs = {"mpeg1video": 0, "mpeg2video": 1, "mpeg4": 2, "vc1": 3,
-              "h264": 4, "vp8": 8, "vp9": 9, "hevc": 10, "av1": 11}
+    codecs = {
+        "mpeg1video": 0,
+        "mpeg2video": 1,
+        "mpeg4": 2,
+        "vc1": 3,
+        "h264": 4,
+        "vp8": 8,
+        "vp9": 9,
+        "hevc": 10,
+        "av1": 11,
+    }
     codec = codecs.get(codec_context.name)
     if codec is None:
         return f"GPU resident decode does not support codec {codec_context.name}"

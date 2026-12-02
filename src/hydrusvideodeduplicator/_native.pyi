@@ -125,9 +125,15 @@ def cuda_hashing_error(ptx_path: str) -> str: ...
 def cuda_hashing_warmup_async(ptx_path: str) -> None: ...
 def cuda_hashing_ready() -> bool: ...
 def hash_frames_cuda(images: list[bytes], ptx_path: str) -> list[tuple[bytes, int]]: ...
-
-
 def hash_nv12_cuda(
-    y: int, uv: int, pitch_y: int, pitch_uv: int, width: int, height: int,
-    matrix: int, full_range: bool, chroma_location: int, ptx_path: str,
+    y: int,
+    uv: int,
+    pitch_y: int,
+    pitch_uv: int,
+    width: int,
+    height: int,
+    matrix: int,
+    full_range: bool,
+    chroma_location: int,
+    ptx_path: str,
 ) -> tuple[bytes, int]: ...

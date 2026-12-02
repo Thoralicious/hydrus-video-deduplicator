@@ -74,8 +74,7 @@ Database version {version} is newer than the installed hydrusvideodeduplicator v
         # Insert the files from the SqliteDict videos table into the hash queue.
         old_videos_data = []
         print(
-            "Migrating perceptually hashed videos from the old table.\n"
-            "This may take a bit, depending your db length."
+            "Migrating perceptually hashed videos from the old table.\nThis may take a bit, depending your db length."
         )
 
         from pickle import loads
@@ -106,8 +105,7 @@ Database version {version} is newer than the installed hydrusvideodeduplicator v
         print_upgrade(version, "0.10.0")
 
         print(
-            "Migrating perceptually hashed videos from the old format.\n"
-            "This may take a bit, depending your db length."
+            "Migrating perceptually hashed videos from the old format.\nThis may take a bit, depending your db length."
         )
 
         import json

@@ -50,7 +50,7 @@ def _inspect(connection, *, check_integrity=True):
         raise DatabaseConversionError("Database has an unrecognized application identifier.")
     if application_id == DedupeDB.EFI_APPLICATION_ID and schema_version != DedupeDB.EFI_SCHEMA_VERSION:
         raise DatabaseConversionError(f"Unsupported EFI schema version {schema_version}.")
-    current = (application_id == DedupeDB.EFI_APPLICATION_ID and version == __version__)
+    current = application_id == DedupeDB.EFI_APPLICATION_ID and version == __version__
     return version, current
 
 
@@ -91,9 +91,11 @@ def _validate_hashes(connection):
 
 
 def _database_files(database):
-    return [Path(str(path) + suffix)
-            for path in (database, state_path_for(database))
-            for suffix in ("", "-wal", "-shm", "-journal")]
+    return [
+        Path(str(path) + suffix)
+        for path in (database, state_path_for(database))
+        for suffix in ("", "-wal", "-shm", "-journal")
+    ]
 
 
 def _recover(database, receipt):
@@ -173,8 +175,10 @@ def convert_database(database: Path) -> ConversionResult:
         backup_directory = database.parent / "db_backup" / f"{stamp}-{uuid4().hex[:8]}"
         backup_directory.mkdir(parents=True)
         paths = [path for path in _database_files(database) if path.exists()]
-        record = {"backup_directory": str(backup_directory.relative_to(database.parent)),
-                  "files": [path.name for path in paths]}
+        record = {
+            "backup_directory": str(backup_directory.relative_to(database.parent)),
+            "files": [path.name for path in paths],
+        }
         temporary_receipt = receipt.with_suffix(f".{uuid4().hex}.tmp")
         try:
             with temporary_receipt.open("x", encoding="utf-8") as stream:
