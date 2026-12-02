@@ -50,6 +50,10 @@ jobs:
         lfs: 'false'
         submodules: 'recursive'
 
+    - name: Install Qt system libraries
+      if: runner.os == 'Linux'
+      run: sudo apt-get update && sudo apt-get install --yes libegl1 libgl1
+
     - name: Set up Python
       uses: actions/setup-python@v6
       with:

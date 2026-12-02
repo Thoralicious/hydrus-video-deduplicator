@@ -22,7 +22,7 @@ CMake, pybind11, and the Hatch build plugin are build requirements installed aut
 On Ubuntu, install `build-essential` and `python3-dev` before installing from source.
 There is no separate `hvdaccelerators` package or Git dependency to install.
 
-The imported source revision and licenses are documented in [native/README.md](../native/README.md).
+The imported source revision and licenses are documented in [native/README.md](https://github.com/Thoralicious/hydrus-video-deduplicator/blob/main/native/README.md).
 
 There are hatch commands for this project are defined in the [pyproject.toml]. They are just aliases for other commands that run in specific environments.
 
