@@ -1,0 +1,961 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="Video Deduplicator for the Hydrus Network.">
+      
+      
+      
+        <link rel="canonical" href="https://hydrusvideodeduplicator.github.io/hydrus-video-deduplicator/usage/">
+      
+      
+        <link rel="prev" href="../installation/">
+      
+      
+        <link rel="next" href="../diagnostics/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+    
+    
+      
+        <title>Usage - Hydrus Video Deduplicator</title>
+      
+    
+    
+      <link rel="stylesheet" href="../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="lime" data-md-color-accent="lime">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#usage" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href=".." title="Hydrus Video Deduplicator" class="md-header__button md-logo" aria-label="Hydrus Video Deduplicator" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            Hydrus Video Deduplicator
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Usage
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: light)" data-md-color-scheme="default" data-md-color-primary="lime" data-md-color-accent="lime"  aria-label="Switch to dark mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M17 6H7c-3.31 0-6 2.69-6 6s2.69 6 6 6h10c3.31 0 6-2.69 6-6s-2.69-6-6-6m0 10H7c-2.21 0-4-1.79-4-4s1.79-4 4-4h10c2.21 0 4 1.79 4 4s-1.79 4-4 4M7 9c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: dark)" data-md-color-scheme="slate" data-md-color-primary="black" data-md-color-accent="lime"  aria-label="Switch to light mode"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M17 7H7a5 5 0 0 0-5 5 5 5 0 0 0 5 5h10a5 5 0 0 0 5-5 5 5 0 0 0-5-5m0 8a3 3 0 0 1-3-3 3 3 0 0 1 3-3 3 3 0 0 1 3 3 3 3 0 0 1-3 3"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/hydrusvideodeduplicator/hydrus-video-deduplicator" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    hydrusvideodeduplicator/hydrus-video-deduplicator
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href=".." title="Hydrus Video Deduplicator" class="md-nav__button md-logo" aria-label="Hydrus Video Deduplicator" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    Hydrus Video Deduplicator
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/hydrusvideodeduplicator/hydrus-video-deduplicator" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    hydrusvideodeduplicator/hydrus-video-deduplicator
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href=".." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Home
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../installation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Installation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Usage
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Usage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#create-a-hydrus-api-key" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Create a Hydrus API key
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#connect-hvd-to-hydrus" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Connect HVD to Hydrus
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#run-hvd" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Run HVD
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#convert-an-existing-database" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Convert an existing database
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#reset-efi-searches" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Reset EFI searches
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#nvidia-hardware-decode" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        NVIDIA hardware decode
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#select-videos-with-a-hydrus-query" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Select videos with a Hydrus query
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#test-runs-and-stage-controls" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Test runs and stage controls
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#file-access-and-prefetch" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        File access and prefetch
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../diagnostics/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Diagnostics
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../faq/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    FAQ
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../theory/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Theory
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../development/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Development
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../contact/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Contact
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../credits/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Credits
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#create-a-hydrus-api-key" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Create a Hydrus API key
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#connect-hvd-to-hydrus" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Connect HVD to Hydrus
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#run-hvd" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Run HVD
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#convert-an-existing-database" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Convert an existing database
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#reset-efi-searches" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Reset EFI searches
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#nvidia-hardware-decode" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        NVIDIA hardware decode
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#select-videos-with-a-hydrus-query" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Select videos with a Hydrus query
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#test-runs-and-stage-controls" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Test runs and stage controls
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#file-access-and-prefetch" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        File access and prefetch
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+  
+
+
+<h1 id="usage">Usage</h1>
+<h2 id="create-a-hydrus-api-key">Create a Hydrus API key</h2>
+<ol>
+<li>In Hydrus, open <strong>Manage Services → Client API</strong> and enable the <a href="https://hydrusnetwork.github.io/hydrus/client_api.html#enabling_the_api">Client API service</a>.</li>
+<li>Create a client API key with <strong>permits everything</strong> enabled. Do not set blacklist or whitelist filters for the key.</li>
+<li>Copy the key when Hydrus displays it. It is a long hexadecimal string, and HVD needs this key to connect.</li>
+</ol>
+<h2 id="connect-hvd-to-hydrus">Connect HVD to Hydrus</h2>
+<p>By default, HVD connects to <code>http://localhost:45869</code>. Set a different address with <code>--api-url</code>. If you use HTTPS, enable <strong>use https</strong> in the Hydrus Client API settings and use an <code>https://</code> URL in HVD. Certificate verification is disabled by default; for the CLI, pass <code>--verify-cert</code> with the certificate path to enable verification. In the GUI, set <code>REQUESTS_CA_BUNDLE</code> to the certificate path.</p>
+<p>If HVD runs inside <a href="https://learn.microsoft.com/en-us/windows/wsl/">WSL</a> and Hydrus runs on Windows, enable <strong>allow non-local connections</strong> in Hydrus' Client API settings and use the appropriate Windows host address.</p>
+<h2 id="run-hvd">Run HVD</h2>
+<p>On Windows, launch <code>hydrusvideodeduplicator-windows-x86_64.exe</code>. On Linux or macOS, run:</p>
+<div class="highlight"><pre><span></span><code>python<span class="w"> </span>-m<span class="w"> </span>hydrusvideodeduplicator
+</code></pre></div>
+<p>Enter the copied API key when prompted. You can also provide it with <code>--api-key</code>.</p>
+<p>To launch the GUI, add <code>--gui</code> and install the GUI dependencies. See all command-line options with <code>--help</code>.</p>
+<p>HVD saves hashing progress to its database and continues from that progress on later runs. You can interrupt processing with <code>Ctrl+C</code> and resume later. This is useful when the first hashing pass would take a long time.</p>
+<h2 id="convert-an-existing-database">Convert an existing database</h2>
+<p>Run this command to examine <code>videohashes.sqlite</code> and convert a legacy database to the current EFI schema:</p>
+<div class="highlight"><pre><span></span><code>python<span class="w"> </span>-m<span class="w"> </span>hydrusvideodeduplicator<span class="w"> </span>--db-convert<span class="w"> </span>--dedup-database-dir<span class="w"> </span><span class="s2">"path/to/database-folder"</span>
+</code></pre></div>
+<p>Conversion runs offline and exits when finished. HVD checks the stored application version and EFI schema markers. Unmarked databases, including older databases already used with EFI, follow the legacy conversion path.</p>
+<p>Normal CLI and GUI startup check these markers before connecting to Hydrus. Close the GUI and run <code>--db-convert</code> when conversion is required. Conversion is the supported upgrade path for legacy databases. <code>--test-run new</code> can start a fresh disposable database without converting the live database.</p>
+<p>The original database and its SQLite companion files move into <code>db_backup/&lt;timestamp-id&gt;/</code> inside the database folder. Existing EFI search-state files move into the same backup. HVD upgrades a working copy and creates a validated EFI <code>videohashes.sqlite</code> containing the cached hashes and pending hash queue. Videos retain their existing hashes. The next search starts fresh EFI coverage.</p>
+<p>Running the command again verifies a current EFI database. Conversion failures restore the original files. An interrupted file move is recovered on the next <code>--db-convert</code> invocation.</p>
+<h2 id="reset-efi-searches">Reset EFI searches</h2>
+<p>EFI tracks query coverage by similarity threshold and retains acknowledged Hydrus submissions. Changing the threshold does not require a reset. Adding videos makes EFI compare existing cached videos against the new hashes.</p>
+<p>The GUI provides two reset controls:</p>
+<table>
+<thead>
+<tr>
+<th>Control</th>
+<th>Effect</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Reset search progress</td>
+<td>Clears completed-query coverage. Keeps cached hashes, pending matches, and acknowledged submissions, so previously submitted pairs are not sent again.</td>
+</tr>
+<tr>
+<td>Reset Hydrus potential duplicates</td>
+<td>Resets potential pairs for eligible videos in Hydrus. After success, clears local query coverage, pending matches, and submission history so a later search can submit those pairs again. Keeps cached hashes.</td>
+</tr>
+</tbody>
+</table>
+<p>Both controls hold the database operation lock. A busy database prevents the reset before API calls or state changes. If a Hydrus request fails, local state is retained.</p>
+<p>The CLI option <code>--clear-search-cache</code> keeps its full-reset behavior: it clears EFI query coverage, pending matches, and submission history before continuing the run. Use it after manually resetting potential duplicates in Hydrus when you want pairs submitted again. It keeps cached hashes and does not reset pairs in Hydrus itself. It cannot be combined with <code>--test-run</code>.</p>
+<h2 id="nvidia-hardware-decode">NVIDIA hardware decode</h2>
+<p>Set <code>HVD_NVDEC=1</code> in the environment or in HVD's <code>.env</code> file to try NVDEC when hashing new videos. This requires an NVIDIA GPU and PyAV 18.1.1 or newer built with CUDA decode support. If you are using an older PyAV version, upgrade it in HVD's Python environment to enable NVDEC. HVD retries with software decode if NVDEC cannot decode a video. Only sampled frames are downloaded for the existing CPU resize and RGB conversion. NVDEC can reduce CPU use, with throughput varying by video and machine.</p>
+<p>Use <code>--diagnostic-mode --trace</code> to check <code>decode_backend</code> and <code>nvdec_fallback_reason</code> in the <code>video_hash_frame_stats</code> event.</p>
+<p>For the experimental GPU resident path, also set <code>HVD_NVDEC_GPU_RESIDENT=1</code>. This path requires PyAV with the public <code>VideoFrame.chroma_location</code> property, verified with PyAV 19.0.2 on Python 3.12. Older PyAV installations use software decode when this path is requested through the environment. NVDEC surfaces stay on device through point resizing, YUV-to-RGB-to-luminance conversion, the Jarosz filter, quality scoring, DCT, and hash quantization. Each selected frame returns only its 32-byte hash and 4-byte quality score. The CPU still handles file access, demuxing, timestamp selection, and combining the frame hashes.</p>
+<p>This path currently accepts progressive 8-bit YUV 4:2:0, even dimensions, and BT.601 or BT.709 color matrices. HVD queries device 0's NVDEC capabilities before decoding and routes incompatible streams through software decode. If a stream changes to an unsupported format during decoding, HVD restarts the file through software decode. Setting <code>use_nvdec=True</code> in the Python API requires the requested path and raises on failure.</p>
+<p>GPU color conversion uses libswscale-compatible integer arithmetic and honors each frame's chroma sample location. The earlier conversion caused differences of 0–4 bits per frame hash. After correction, all 35 sampled frames across three H.264/HEVC clips matched exactly. Resized RGB also matched byte for byte in 112 synthetic cases covering four sizes, seven chroma locations, BT.601/709, and full/limited range. These checks establish parity for the tested inputs and PyAV/FFmpeg build. Keep the path experimental pending representative library validation. Trace events set <code>gpu_resident=true</code> when this path completed. The switch applies to newly hashed videos.</p>
+<h2 id="select-videos-with-a-hydrus-query">Select videos with a Hydrus query</h2>
+<p>Use <code>--query</code> to choose which videos HVD processes. The query uses Hydrus tag syntax. For example, to select videos tagged <code>character:batman</code>:</p>
+<div class="highlight"><pre><span></span><code>python<span class="w"> </span>-m<span class="w"> </span>hydrusvideodeduplicator<span class="w"> </span>--query<span class="w"> </span><span class="s2">"character:batman"</span>
+</code></pre></div>
+<p>You can combine the query with other options, such as an alternate API address:</p>
+<div class="highlight"><pre><span></span><code>python<span class="w"> </span>-m<span class="w"> </span>hydrusvideodeduplicator<span class="w"> </span>--api-url<span class="w"> </span><span class="s2">"http://localhost:45869"</span><span class="w"> </span>--query<span class="w"> </span><span class="s2">"character:batman"</span>
+</code></pre></div>
+<h2 id="test-runs-and-stage-controls">Test runs and stage controls</h2>
+<p>Normal runs submit duplicate relationships by default. Test runs default to <strong>not</strong> submitting them and save discovered pairs as JSON. Test-run reports and diagnostic logs default to <code>&lt;DEDUP_DATABASE_DIR&gt;/logs</code>; use <code>--log-path</code> to choose another output directory.</p>
+<table>
+<thead>
+<tr>
+<th>Option</th>
+<th>Database behavior</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>--test-run new</code></td>
+<td>Start with a fresh <code>test-videohashes.sqlite</code> database.</td>
+</tr>
+<tr>
+<td><code>--test-run temp</code></td>
+<td>Replace <code>test-videohashes.sqlite</code> with a disposable copy of the existing <code>videohashes.sqlite</code>, then continue from its progress.</td>
+</tr>
+<tr>
+<td><code>--test-run save</code></td>
+<td>Use <code>videohashes.sqlite</code> and preserve progress made during the run.</td>
+</tr>
+</tbody>
+</table>
+<p>To allow a test run to submit duplicate relationships, explicitly add <code>--submit-results true</code>. Add <code>--submit-results false</code> to disable submissions during a normal run too. HVD prints whether results will be submitted before processing.</p>
+<p>EFI query progress is checkpointed after 32 collections or 1 second since the last checkpoint, whichever comes first. Set <code>--efi-progress-batch-size</code> to change the collection limit and <code>--batch-interval-seconds</code> to change the time interval. The timer is checked after a collection finishes, so one long collection can delay its checkpoint. If interrupted, HVD may repeat completed queries since the last checkpoint, but their results remain safe to recompute.</p>
+<p>Use <code>--skip search</code> to hash selected videos and stop before EFI index construction and duplicate search. Use <code>--skip hash</code> to search using hashes already stored in the database, without hashing new videos.</p>
+<p>Add <code>--diagnostic-mode</code> to write phase logs and resource samples. See the <a href="../diagnostics/">diagnostics guide</a> for details.</p>
+<h2 id="file-access-and-prefetch">File access and prefetch</h2>
+<p>When the Hydrus API address is a loopback address, HVD prefers the local file path returned by Hydrus. If the path is unavailable, it falls back to downloading the file through the API. HVD retries opening a local path for up to two seconds by default before falling back; set <code>HVD_NAS_GRACE_SECONDS</code> to change that delay.</p>
+<p>Network-share paths are used only when their exact share root is trusted. Set <code>HVD_TRUSTED_UNC_SHARE</code> to that root, for example <code>\\server\share</code>.</p>
+<p>HVD reads trusted local-path files directly during decoding; it does not copy the full compressed file into an HVD prefetch buffer. When local-path access is unavailable, known-size HTTP inputs may be prefetched by one background worker while current videos are hashed. HTTP prefetch is bounded by both the input-buffer byte cap and a file-count cap of twice the number of active file-processing workers; the count cap follows changes in active worker count. Set <code>HVD_INPUT_BUFFER_MIB</code> in the environment or <code>.env</code> file to choose a saved input-buffer cap in MiB; <code>0</code> disables HTTP prefetch while keeping local-path access. Without a saved cap, HVD uses 25% of installed RAM when that much RAM is currently available. If RAM information cannot be read, or currently available RAM is below that threshold, HVD uses a 768 MiB fallback cap. Video decoding and other process memory are outside this input-buffer limit.</p>
+<p>See the <a href="../faq/">FAQ</a> for more help.</p>
+
+
+
+
+
+
+
+  
+    
+  
+  
+
+
+  <aside class="md-source-file">
+    
+      
+  <span class="md-source-file__fact">
+    <span class="md-icon" title="Last update">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
+    </span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="December 2, 2026 09:46:41 UTC">December 2, 2026</span>
+  </span>
+
+    
+    
+    
+    
+  </aside>
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": [], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+    
+    
+      <script src="../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>
