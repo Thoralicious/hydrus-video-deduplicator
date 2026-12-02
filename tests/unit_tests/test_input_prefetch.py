@@ -6,7 +6,7 @@ from unittest.mock import Mock
 import pytest
 
 import hydrusvideodeduplicator.dedup as dedup
-from hydrusvideodeduplicator.db import DedupeDB, vptree
+from hydrusvideodeduplicator.db import DedupeDB
 
 
 MIB = 1024**2
@@ -297,7 +297,6 @@ def test_balanced_cancellation_preserves_current_batch_and_continues(monkeypatch
     files = ["a" * 64, "b" * 64]
     database = DedupeDB.DedupeDb(tmp_path, "videohashes.sqlite")
     database.init_connection()
-    vptree.TemporaryIntegerTableNameCache()
     database.create_tables()
     database.commit()
     deduper = object.__new__(dedup.HydrusVideoDeduplicator)

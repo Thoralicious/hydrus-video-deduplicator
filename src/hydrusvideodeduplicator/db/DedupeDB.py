@@ -6,8 +6,6 @@ import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 
-from rich import print
-
 from ..__about__ import __version__
 
 
@@ -146,7 +144,7 @@ class DedupeDb:
     Tables
     """
 
-    def create_tables(self, *, efi=False):
+    def create_tables(self):
         # version table
         self.execute("CREATE TABLE IF NOT EXISTS version (version TEXT)")
         self.execute("INSERT INTO version (version) VALUES (:version)", {"version": __version__})
@@ -162,79 +160,16 @@ class DedupeDb:
             "CREATE TABLE IF NOT EXISTS shape_perceptual_hash_map ( phash_id INTEGER, hash_id INTEGER, PRIMARY KEY ( phash_id, hash_id ) )"  # noqa: E501
         )
 
-        if not efi:
-            # Legacy callers still use these tables while VP-tree support exists.
-            self.execute(
-                "CREATE TABLE IF NOT EXISTS shape_vptree ( phash_id INTEGER PRIMARY KEY, parent_id INTEGER, radius INTEGER, inner_id INTEGER, inner_population INTEGER, outer_id INTEGER, outer_population INTEGER )"  # noqa: E501
-            )
-            self.execute("CREATE TABLE IF NOT EXISTS shape_maintenance_branch_regen ( phash_id INTEGER PRIMARY KEY )")
-            self.execute(
-                "CREATE TABLE IF NOT EXISTS shape_search_cache ( hash_id INTEGER PRIMARY KEY, searched_distance INTEGER )"
-            )
-
-        # vptree insert queue. this is the list of files and their phashes that need to be inserted into the vptree.
-        # when entries are added to this queue they don't exist at all in the other tables. they don't have a hash_id
-        # or phash_id yet, unless those already exist from other files.
-        # this is just a table to store the phashes until they are properly inserted into the vptree, since inserting
-        # can take a while.
+        # Pending hashes are searched directly alongside stored collections.
         self.execute(
             "CREATE TABLE IF NOT EXISTS phashed_file_queue ( file_hash BLOB_BYTES NOT NULL UNIQUE, phash BLOB_BYTES NOT NULL, PRIMARY KEY ( file_hash, phash ) )"  # noqa: E501
         )
-        if efi:
-            self.execute(f"PRAGMA application_id={EFI_APPLICATION_ID}")
-            self.execute(f"PRAGMA user_version={EFI_SCHEMA_VERSION}")
+        self.execute(f"PRAGMA application_id={EFI_APPLICATION_ID}")
+        self.execute(f"PRAGMA user_version={EFI_SCHEMA_VERSION}")
 
     """
     Utility
     """
-
-    def clear_search_tree(self):
-        """Clear the search tree. The search cache will also be cleared. Does not clear the perceptual hash map."""
-        # Note: Need a separate cursor here since we're running queries in the loop that overwrite this cursor.
-        cur = self.conn.cursor()
-        cur.execute("SELECT phash_id, hash_id FROM shape_perceptual_hash_map")
-
-        # Move the files back into the queue so that the tree can be rebuilt.
-        for phash_id, hash_id in cur:
-            phash_result = self.execute(
-                "SELECT phash FROM shape_perceptual_hashes WHERE phash_id = :phash_id", {"phash_id": phash_id}
-            ).fetchone()
-            if not phash_result:
-                # This should not happen. Perceptual hashes should always be in the database if there is a phash_id,
-                # otherwise we have no idea what perceptual hash it is.
-                print(
-                    f"ERROR clearing search tree while to get perceptual_hash from phash_id {phash_id}. perceptual_hash not found. Your DB may be corrupt."  # noqa: E501
-                )
-                continue
-            perceptual_hash = phash_result[0]
-
-            file_hash_result = self.execute(
-                "SELECT file_hash FROM files WHERE hash_id = :hash_id", {"hash_id": hash_id}
-            ).fetchone()
-            if not file_hash_result:
-                # This should not happen. File hashes should always be in the database if there is a hash_id,
-                # otherwise we have no idea what file it is in Hydrus.
-                print(
-                    f"ERROR clearing search tree while to get file_hash from hash_id {hash_id}. file_hash not found. Your DB may be corrupt."  # noqa: E501
-                )
-                continue
-            file_hash = file_hash_result[0]
-
-            self.add_to_phashed_files_queue(file_hash, perceptual_hash)
-
-        self.execute("DELETE FROM shape_vptree")
-        self.execute("DELETE FROM shape_search_cache")
-        self.execute("DELETE FROM shape_maintenance_branch_regen")
-
-    def clear_search_cache(self):
-        """Clear the search cache for all files."""
-        from .vptree import VpTreeManager
-
-        tree = VpTreeManager(self)
-        result = self.execute("SELECT hash_id FROM shape_search_cache").fetchall()
-        if result:
-            hash_ids = [hash_id[0] for hash_id in result]
-            tree.reset_search(hash_ids)
 
     def add_file(self, file_hash: str):
         """Add a file to the db. If it already exists, do nothing."""
@@ -270,10 +205,7 @@ class DedupeDb:
 
     def add_to_phashed_files_queue(self, file_hash: str, perceptual_hash: bytes):
         """
-        Add a file and its corresponding perceptual hash to the queue to be inserted into the vptree.
-
-        We keep the queue of files to be inserted in the vptree in a separate table to avoid any potential issues
-        with assumptions of what needs to exist when/where for vptree operations.
+        Store a file's pending perceptual hashes for direct EFI searches.
 
         If the file hash is already in the queue, it will be replaced with the new perceptual hash.
         """
@@ -285,7 +217,6 @@ class DedupeDb:
     def associate_file_with_perceptual_hash(self, file_hash: str, perceptual_hash: bytes):
         """
         Associate a file with a perceptual hash in the database.
-        This will insert the file into the VpTree.
         If the file already has a perceptual hash, it will be overwritten.
 
         Note:
@@ -293,15 +224,10 @@ class DedupeDb:
         Files can have identical perceptual hashes.
         This is not even that rare, e.g. a video that is all the same color.
         """
-        from .vptree import VpTreeManager
-
         hash_id = self.get_hash_id(file_hash)
 
         perceptual_hash_id = self.get_phash_id(perceptual_hash)
         assert perceptual_hash_id is not None
-
-        tree = VpTreeManager(self)
-        tree.add_leaf(perceptual_hash_id, perceptual_hash)
 
         already_exists = self.execute(
             "SELECT hash_id FROM shape_perceptual_hash_map WHERE hash_id = :hash_id", {"hash_id": hash_id}
@@ -310,18 +236,10 @@ class DedupeDb:
         if already_exists:
             self.execute("DELETE FROM shape_perceptual_hash_map WHERE hash_id = :hash_id", {"hash_id": hash_id})
 
-        res = self.execute(
+        self.execute(
             "INSERT INTO shape_perceptual_hash_map ( phash_id, hash_id ) VALUES ( :phash_id, :hash_id )",
             {"phash_id": perceptual_hash_id, "hash_id": hash_id},
         )
-
-        # NOTE: We must fetchone here so that the rowcount is updated.
-        res.fetchone()
-        if res.rowcount > 0:
-            self.execute(
-                "REPLACE INTO shape_search_cache ( hash_id, searched_distance ) VALUES ( :hash_id, :searched_distance );",  # noqa: E501
-                {"hash_id": hash_id, "searched_distance": None},
-            )
 
     def get_version(self) -> str:
         if self.does_table_exist("version"):

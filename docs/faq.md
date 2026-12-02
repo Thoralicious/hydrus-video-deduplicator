@@ -51,8 +51,6 @@ See [Where are the video hashes stored?](#where-are-the-video-hashes-stored) loc
 
 You can run the program again when you add more files to find more duplicates.
 
-The legacy VP-tree search is available with `--use-vptree`.
-
 See the [Theory](theory.md) for an in-depth explanation for how it all works.
 
 > **Note**: You can skip any of the steps to find duplicates for only a few videos at a time. The next time you

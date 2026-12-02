@@ -15,9 +15,9 @@ import typer
 from typer.testing import CliRunner
 
 from hydrusvideodeduplicator import entrypoint
-from hydrusvideodeduplicator.db import DedupeDB, vptree
+from hydrusvideodeduplicator.db import DedupeDB
 from hydrusvideodeduplicator.db_lock import DatabaseBusyError, database_lock
-from hydrusvideodeduplicator.dedup import HydrusVideoDeduplicator
+from hydrusvideodeduplicator.dedup import FileHasher, HydrusVideoDeduplicator
 from hydrusvideodeduplicator.frame_index_search import run_frame_index_search
 from hydrusvideodeduplicator.frame_index_state import FrameSearchState, state_path_for
 from hydrusvideodeduplicator.search_diagnostics import SearchDiagnostics
@@ -27,7 +27,6 @@ from hydrusvideodeduplicator.search_diagnostics import SearchDiagnostics
 def database(tmp_path):
     db = DedupeDB.DedupeDb(tmp_path, "videohashes.sqlite")
     db.init_connection()
-    vptree.TemporaryIntegerTableNameCache()
     db.create_tables()
     db.commit()
     try:
@@ -212,72 +211,6 @@ def test_pending_submission_failure_can_be_retried(database):
     submit.assert_called_once()
 
 
-@pytest.mark.parametrize("interruption", ["skip", "keyboard", "submission"])
-def test_reverse_search_interruption_keeps_new_files_pending(database, monkeypatch, interruption):
-    db = database
-    old_files, new_file = ("a" * 64, "b" * 64), "c" * 64
-    for key in old_files:
-        add_hashed(db, key, bytes(32))
-        db.execute("UPDATE shape_search_cache SET searched_distance=11 WHERE hash_id=?", (db.get_hash_id(key),))
-    add_hashed(db, new_file, bytes(32) + bytes([255]) * 32)
-    db.commit()
-    deduper = make_deduper(db, 90)
-    deduper.frame_index = False
-    submit = deduper.client.client.set_file_relationships
-    actual_distance = vptree.calculate_distance
-    checks = 0
-
-    def distance(*args):
-        nonlocal checks
-        checks += 1
-        if interruption == "keyboard" and checks == 2:
-            raise KeyboardInterrupt
-        return actual_distance(*args)
-
-    with monkeypatch.context() as scoped:
-        scoped.setattr(vptree, "calculate_distance", distance)
-        if interruption == "skip":
-            deduper.should_skip_step_fn = lambda: checks >= 1
-            assert deduper.find_potential_duplicates() == 1
-        else:
-            if interruption == "submission":
-                submit.side_effect = [None, RuntimeError("Simulated submission failure")]
-            error = KeyboardInterrupt if interruption == "keyboard" else RuntimeError
-            with pytest.raises(error):
-                deduper.find_potential_duplicates()
-    db.commit()
-    assert db.execute(
-        "SELECT searched_distance FROM shape_search_cache WHERE hash_id=?", (db.get_hash_id(new_file),)
-    ).fetchone() == (None,)
-    deduper.should_skip_step_fn = None
-    submit.reset_mock(side_effect=True)
-    assert deduper.find_potential_duplicates() == 2
-    pairs = {frozenset((call.args[0][0]["hash_a"], call.args[0][0]["hash_b"])) for call in submit.call_args_list}
-    assert pairs == {frozenset((key, new_file)) for key in old_files}
-    assert db.execute(
-        "SELECT searched_distance FROM shape_search_cache WHERE hash_id=?", (db.get_hash_id(new_file),)
-    ).fetchone() == (11,)
-
-
-def test_legacy_no_submission_run_does_not_consume_live_progress(database):
-    db = database
-    for key in ("a" * 64, "b" * 64):
-        add_hashed(db, key, bytes(32))
-    db.commit()
-    deduper = make_deduper(db)
-    deduper.frame_index = False
-    deduper.submit_results = False
-    assert deduper.find_potential_duplicates() == 1
-    db.commit()
-    deduper.client.client.set_file_relationships.assert_not_called()
-    assert db.execute("SELECT searched_distance FROM shape_search_cache").fetchall() == [(None,), (None,)]
-    deduper.submit_results = True
-    assert deduper.find_potential_duplicates() == 1
-    deduper.client.client.set_file_relationships.assert_called_once()
-    db.commit()
-    assert deduper.find_potential_duplicates() == 0
-
-
 @pytest.mark.parametrize("collect", [False, True])
 def test_efi_only_collects_pairs_when_requested(database, monkeypatch, collect):
     deduper = make_deduper(database)
@@ -298,17 +231,153 @@ def test_efi_only_collects_pairs_when_requested(database, monkeypatch, collect):
     assert deduper.test_run_pairs == ({("a" * 64, "b" * 64): [100, 50]} if collect else {})
 
 
-@pytest.mark.parametrize("collect", [False, True])
-def test_legacy_only_collects_pairs_when_requested(database, collect):
+@pytest.mark.parametrize("interruption", ["skip", "keyboard", "submission"])
+def test_incremental_interruption_preserves_pending_files_and_acknowledged_pairs(database, interruption):
+    old_files, new_file = ("a" * 64, "b" * 64), "c" * 64
+    for key in old_files:
+        add_hashed(database, key, bytes(32))
+    database.commit()
+    assert exact_search(database, Mock(), 90)["complete"]
+    add_hashed(database, new_file, bytes(32) + bytes([255]) * 32)
+    database.commit()
+    submit = Mock()
+    should_skip = None
+    if interruption == "skip":
+        def should_skip():
+            return submit.call_count >= 1
+    else:
+        error = KeyboardInterrupt if interruption == "keyboard" else RuntimeError("Submission failed")
+        submit.side_effect = [None, error]
+
+    interrupted = exact_search(database, submit, 90, should_skip=should_skip)
+
+    assert interrupted["status"] == ("failed" if interruption == "submission" else "interrupted")
+    assert interrupted["submitted_pairs"] == 1
+    with closing(FrameSearchState(state_path_for(database.db_dir / database.db_name))) as state:
+        assert new_file not in state.completed_at("test-client", 90)
+        assert all(generation < state.inventory_generation
+                   for generation in state.completion_generations("test-client", 90).values())
+    submitted_before_retry = [frozenset(call.args) for call in submit.call_args_list[:1]]
+    submit.reset_mock(side_effect=True)
+
+    retried = exact_search(database, submit, 90)
+
+    assert retried["complete"] and retried["submitted_pairs"] == 1
+    submitted = submitted_before_retry + [frozenset(call.args) for call in submit.call_args_list]
+    assert len(submitted) == len(set(submitted)) == 2
+    assert set(submitted) == {frozenset((key, new_file)) for key in old_files}
+
+
+def test_efi_no_submission_run_leaves_live_search_eligible(database):
     for key in ("a" * 64, "b" * 64):
         add_hashed(database, key, bytes(32))
     database.commit()
-    deduper = make_deduper(database)
-    deduper.frame_index = False
-    deduper.submit_results = False
-    deduper.collect_test_run_pairs = collect
-    assert deduper.find_potential_duplicates() == 1
-    assert deduper.test_run_pairs == ({("a" * 64, "b" * 64): [100, 100]} if collect else {})
+    submit = Mock()
+
+    dry = exact_search(database, submit, 50, submission_enabled=False)
+
+    assert dry["complete"] and dry["unique_pairs"] == 1
+    submit.assert_not_called()
+    assert not state_path_for(database.db_dir / database.db_name).exists()
+    live = exact_search(database, submit, 50)
+    assert live["complete"] and live["submitted_pairs"] == 1
+    submit.assert_called_once()
+    assert exact_search(database, submit, 50)["submitted_pairs"] == 0
+
+
+@pytest.mark.parametrize("option", ["--use-vptree", "--clear-search-tree"])
+def test_cli_rejects_removed_tree_options(option):
+    app = typer.Typer()
+    app.command()(entrypoint.main)
+
+    result = CliRunner().invoke(app, [option])
+
+    assert result.exit_code == 2
+    assert "No such option" in result.output
+
+
+def test_efi_pipeline_searches_new_hashes_directly_from_pending_queue(database, monkeypatch):
+    client = Mock()
+    files = ["a" * 64, "b" * 64]
+    client.get_video_hashes.return_value = files
+    client.get_potential_duplicate_count_hydrus.return_value = 0
+    client.client.api_url = "http://localhost:45869"
+    client.client.get_services.return_value = {"services": {"local": {"type": 2}}}
+    monkeypatch.setenv("HVD_CPU_GPU_DECODE_BALANCE", "0")
+    monkeypatch.setattr("hydrusvideodeduplicator.dedup.input_buffer_budget", lambda: 0)
+    monkeypatch.setattr(FileHasher, "_local_file_path", lambda *_args: None)
+    monkeypatch.setattr(FileHasher, "_fetch_file", lambda *_args: b"video")
+    monkeypatch.setattr(FileHasher, "_phash_file", lambda *_args, **_kwargs: bytes(32))
+    deduper = HydrusVideoDeduplicator(database, client=client)
+    deduper.frame_index_workers = 1
+
+    assert deduper.deduplicate(skip_hashing=False) == 1
+
+    client.client.set_file_relationships.assert_called_once()
+    assert database.get_num_phashed_files() == len(files)
+    assert database.execute("SELECT COUNT(*) FROM phashed_file_queue").fetchone()[0] == len(files)
+    assert database.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 0
+    tables = {row[0] for row in database.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert tables == {"version", "files", "shape_perceptual_hashes", "shape_perceptual_hash_map",
+                      "phashed_file_queue"}
+
+
+def test_gui_starts_with_efi_database_and_without_reset_controls(tmp_path):
+    pytest.importorskip("PySide6.QtWidgets")
+    script = """
+from contextlib import closing
+import logging
+from pathlib import Path
+import sqlite3
+import sys
+import time
+from PySide6.QtWidgets import QApplication, QPushButton
+from hydrusvideodeduplicator.config import Config
+from hydrusvideodeduplicator.dedup import HashingProgress, SearchingForDuplicatesProgress, DoneProgress
+from hydrusvideodeduplicator.gui.gui import MainWindow
+
+app = QApplication([])
+config = Config._load({'DEDUP_DATABASE_DIR': sys.argv[1], 'HYDRUS_API_KEY': 'test'})
+window = MainWindow(logging.getLogger('gui-smoke'), config)
+try:
+    path = Path(sys.argv[1]) / 'videohashes.sqlite'
+    expected_tables = {'version', 'files', 'shape_perceptual_hashes', 'shape_perceptual_hash_map', 'phashed_file_queue'}
+    deadline = time.monotonic() + 5
+    tables = set()
+    while tables != expected_tables and time.monotonic() < deadline:
+        app.processEvents()
+        if path.exists():
+            with closing(sqlite3.connect(path)) as connection:
+                tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        time.sleep(.01)
+    assert tables == expected_tables, tables
+    labels = [button.text() for button in window.findChildren(QPushButton)]
+    assert all('Clear Search' not in text and 'Reset Potential' not in text for text in labels), labels
+    for progress in [HashingProgress(1, 2), SearchingForDuplicatesProgress(1, 2), DoneProgress(None)]:
+        window.progress_updated_callback(progress)
+    for threshold in ('0', 'nan', '101'):
+        window.similarity_threshold_textbox.setText(threshold)
+        try:
+            window.get_dedupe_params()
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError(threshold)
+    window.similarity_threshold_textbox.setText('50')
+    assert window.get_dedupe_params().similarity_threshold == 50
+finally:
+    window.close()
+    app.processEvents()
+    assert not window.worker_thread.isRunning()
+"""
+    environment = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+
+    result = subprocess.run(
+        [os.sys.executable, "-c", script, str(tmp_path)], env=environment,
+        text=True, capture_output=True, timeout=30,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_test_database_copy_accepts_relative_directory_and_copies_state(database, monkeypatch):
@@ -387,8 +456,7 @@ def test_cli_only_collects_test_run_reports(database, monkeypatch, capsys, mode,
         }
 
 
-@pytest.mark.parametrize("clear_option", ["clear_search_cache", "clear_search_tree"])
-def test_busy_cli_preserves_search_state(database, monkeypatch, clear_option):
+def test_busy_cli_preserves_search_state(database, monkeypatch):
     path = database.db_dir / database.db_name
     digests = {"a" * 64: b"a", "b" * 64: b"b"}
     with closing(FrameSearchState(state_path_for(path))) as state:
@@ -403,7 +471,7 @@ def test_busy_cli_preserves_search_state(database, monkeypatch, clear_option):
     with database_lock(path), pytest.raises(typer.Exit) as failure:
         entrypoint.main(
             api_key="review-dummy", dedup_database_dir=database.db_dir,
-            frame_index_workers=1, **{clear_option: True},
+            frame_index_workers=1, clear_search_cache=True,
         )
 
     assert failure.value.exit_code == 1

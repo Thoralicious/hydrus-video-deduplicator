@@ -86,7 +86,7 @@ def test_fresh_efi_database_is_already_current(tmp_path):
     database.init_connection()
     try:
         with database.conn:
-            database.create_tables(efi=True)
+            database.create_tables()
     finally:
         database.close()
 
@@ -271,7 +271,7 @@ assert 'hydrusvideodeduplicator.db.vptree' not in sys.modules
 def test_conversion_uses_sql_without_tree_reset_or_association_methods(tmp_path, monkeypatch):
     database = tmp_path / "videohashes.sqlite"
     create_legacy_database(database, "0.9.0")
-    for method in ("clear_search_tree", "clear_search_cache", "associate_file_with_perceptual_hash"):
+    for method in ("add_file", "add_perceptual_hash", "associate_file_with_perceptual_hash"):
         monkeypatch.setattr(DedupeDB.DedupeDb, method, Mock(side_effect=AssertionError("Tree operation called")))
 
     result = db_conversion.convert_database(database)

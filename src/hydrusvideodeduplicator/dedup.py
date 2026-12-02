@@ -180,10 +180,15 @@ class FileHasher:
             return None
 
         try:
-            with self.diagnostics.operation("local_path_lookup", file_hash=file_hash) if self.diagnostics else nullcontext():
+            with (
+                self.diagnostics.operation("local_path_lookup", file_hash=file_hash)
+                if self.diagnostics else nullcontext()
+            ):
                 result = self.api.get_file_path(hash_=file_hash)
             path = Path(result["path"])
-        except (hydrus_api.HydrusAPIException, RequestException, AttributeError, KeyError, TypeError, ValueError) as exc:
+        except (
+            hydrus_api.HydrusAPIException, RequestException, AttributeError, KeyError, TypeError, ValueError
+        ) as exc:
             if _is_hydrus_transport_failure(exc):
                 self._record_local_path_failure()
             return None
@@ -220,7 +225,10 @@ class FileHasher:
             error = RuntimeError("HTTP hashing circuit is open after repeated Hydrus connection failures.")
             raise HydrusApiException(error, transport_failure=True)
         try:
-            with self.diagnostics.operation("video_download", file_hash=file_hash) if self.diagnostics else nullcontext():
+            with (
+                self.diagnostics.operation("video_download", file_hash=file_hash)
+                if self.diagnostics else nullcontext()
+            ):
                 response = (self.api.get_file(hash_=file_hash) if timeout is None
                             else self.api.get_file(hash_=file_hash, timeout=timeout))
                 with closing(response):
@@ -656,12 +664,6 @@ class HashingProgress:
 
 
 @dataclass
-class BuildingSearchTreeProgress:
-    complete: int
-    total: int
-
-
-@dataclass
 class SearchingForDuplicatesProgress:
     complete: int
     total: int
@@ -674,7 +676,7 @@ class DoneProgress:
 
 @dataclass
 class DedupeProgress:
-    progress: NoneProgress | HashingProgress | BuildingSearchTreeProgress | SearchingForDuplicatesProgress
+    progress: NoneProgress | HashingProgress | SearchingForDuplicatesProgress
 
 
 if TYPE_CHECKING:
@@ -702,7 +704,6 @@ class HydrusVideoDeduplicator:
         self.submit_results = True
         self.test_run_pairs = {}
         self.collect_test_run_pairs = False
-        self.frame_index = True
         self.frame_index_workers = -2
         self.frame_index_persist_progress = False
         self.frame_index_progress_batch_size = 32
@@ -754,9 +755,8 @@ class HydrusVideoDeduplicator:
 
         Dedupe Algorithm:
         1. Perceptually hash the videos.
-        2. Insert the perceptual hashes into the vptree
-        3. Search for similar videos in the vptree.
-        4. Mark the similar videos as potential duplicates in Hydrus.
+        2. Search cached frame hashes with EFI.
+        3. Mark qualifying pairs as potential duplicates in Hydrus.
 
         Returns the number of similar pairs found during searching.
         """
@@ -776,7 +776,10 @@ class HydrusVideoDeduplicator:
             with self.db.conn:
                 stats = PerceptualHashingStats()
                 try:
-                    with self.diagnostics.operation("hashing_and_queueing", total_files=len(video_hashes)) if self.diagnostics else nullcontext():
+                    with (
+                        self.diagnostics.operation("hashing_and_queueing", total_files=len(video_hashes))
+                        if self.diagnostics else nullcontext()
+                    ):
                         stats = self.add_perceptual_hashes_to_db(video_hashes)
                 except CancelledPerceptualHashException as exc:
                     # Interrupted, but on purpose.
@@ -829,27 +832,6 @@ class HydrusVideoDeduplicator:
             if self.update_progress_callback:
                 self.update_progress_callback(DoneProgress(None))
             return 0
-
-        if not self.frame_index:
-            print("\nTip: You can skip building the search tree at any time by pressing CTRL+C.\n")
-            self.db.begin_transaction()
-            with self.db.conn:
-                try:
-                    with self.diagnostics.operation("search_tree_insertion") if self.diagnostics else nullcontext():
-                        self.process_phashed_file_queue()
-                except KeyboardInterrupt:
-                    print("[yellow]Building the search tree was interrupted! Progress was saved.")
-                else:
-                    print("[green]Finished fully building the search tree.")
-
-            self.db.begin_transaction()
-            with self.db.conn:
-                try:
-                    self.run_maintenance()
-                except KeyboardInterrupt:
-                    print("[yellow]Maintenance was interrupted!")
-                else:
-                    print("[green]Finished maintenance.")
 
         # Number of potential duplicates before adding more.
         # This is just to print info for the user.
@@ -1167,7 +1149,10 @@ class HydrusVideoDeduplicator:
                                     if self.diagnostics:
                                         self.diagnostics.emit("decode_balance_route", file_hash=file_hash,
                                                               route="nvdec", reason=None, stream=stream_profile)
-                                    with self.diagnostics.operation("video_fetch_and_hash", file_hash=file_hash) if self.diagnostics else nullcontext():
+                                    with (
+                                        self.diagnostics.operation("video_fetch_and_hash", file_hash=file_hash)
+                                        if self.diagnostics else nullcontext()
+                                    ):
                                         result = nvdec_hasher._hash_resolved_input(
                                             file_hash, source_file, source, "nvdec"
                                         )
@@ -1202,7 +1187,8 @@ class HydrusVideoDeduplicator:
                         try:
                             task = task_queue.get(timeout=0.05)
                         except queue.Empty:
-                            if prefetch_done.is_set() and nvdec_done.is_set() and cpu_only_queue.empty() and task_queue.empty():
+                            if (prefetch_done.is_set() and nvdec_done.is_set()
+                                    and cpu_only_queue.empty() and task_queue.empty()):
                                 return
                             continue
                     if task is None:
@@ -1251,7 +1237,10 @@ class HydrusVideoDeduplicator:
                                                       route="software",
                                                       reason="CPU worker claimed shared FIFO job",
                                                       worker=worker_name)
-                            with self.diagnostics.operation("video_fetch_and_hash", file_hash=file_hash) if self.diagnostics else nullcontext():
+                            with (
+                                self.diagnostics.operation("video_fetch_and_hash", file_hash=file_hash)
+                                if self.diagnostics else nullcontext()
+                            ):
                                 result = cpu_hasher._hash_resolved_input(
                                     file_hash, source_file, source, "software"
                                 )
@@ -1293,7 +1282,9 @@ class HydrusVideoDeduplicator:
                             except queue.Empty:
                                 if circuit_breakers.http_open:
                                     if self.diagnostics:
-                                        self.diagnostics.emit("decode_balance_stop", reason="Hydrus HTTP circuit opened")
+                                        self.diagnostics.emit(
+                                            "decode_balance_stop", reason="Hydrus HTTP circuit opened"
+                                        )
                                     stop_workers.set()
                                     stats.stopped_due_to_hydrus_outage = True
                                     stats.skipped_after_hydrus_outage_count = len(video_hashes) - pbar.n
@@ -1326,7 +1317,10 @@ class HydrusVideoDeduplicator:
                                     if self.page_logger:
                                         self.page_logger.add_failed_video(result.file_hash)
                             else:
-                                with self.diagnostics.operation("database_hash_queue_write") if self.diagnostics else nullcontext():
+                                with (
+                                    self.diagnostics.operation("database_hash_queue_write")
+                                    if self.diagnostics else nullcontext()
+                                ):
                                     self.db.add_to_phashed_files_queue(result.file_hash, result.perceptual_hash)
                                 stats.success_hash_count += 1
                                 if stats.success_hash_count % 4 == 0:
@@ -1420,7 +1414,10 @@ class HydrusVideoDeduplicator:
                     if isinstance(prepared, FailedPerceptuallyHashedFile):
                         result = prepared
                     else:
-                        with self.diagnostics.operation("video_fetch_and_hash", file_hash=video_hash) if self.diagnostics else nullcontext():
+                        with (
+                            self.diagnostics.operation("video_fetch_and_hash", file_hash=video_hash)
+                            if self.diagnostics else nullcontext()
+                        ):
                             result = filehasher.hash_buffer(video_hash, prepared)
                     del prepared
                     if local_buffer and isinstance(result, FailedPerceptuallyHashedFile):
@@ -1440,7 +1437,10 @@ class HydrusVideoDeduplicator:
                             if self.page_logger:
                                 self.page_logger.add_failed_video(result.file_hash)
                     else:
-                        with self.diagnostics.operation("database_hash_queue_write") if self.diagnostics else nullcontext():
+                        with (
+                            self.diagnostics.operation("database_hash_queue_write")
+                            if self.diagnostics else nullcontext()
+                        ):
                             self.db.add_to_phashed_files_queue(result.file_hash, result.perceptual_hash)
                         stats.success_hash_count += 1
                         successful_phashed_count += 1
@@ -1479,61 +1479,6 @@ class HydrusVideoDeduplicator:
         with self.diagnostics.operation("hydrus_relationship_submission") if self.diagnostics else nullcontext():
             self.client.client.set_file_relationships([new_relationship])
 
-    def process_phashed_file_queue(self):
-        """
-        Process the files in the phashed files queue.
-        This inserts the queue entries into their respective tables and then inserts the file into the vptree.
-        """
-        results = self.db.execute("SELECT file_hash, phash FROM phashed_file_queue").fetchall()
-        with tqdm(
-            total=len(results),
-            desc="Building search tree",
-            dynamic_ncols=True,
-            unit="file",
-            colour="BLUE",
-        ) as pbar:
-            processed_count = 0
-            for file_hash, perceptual_hash in results:
-                if self.update_progress_callback:
-                    self.update_progress_callback(BuildingSearchTreeProgress(complete=pbar.n, total=pbar.total))
-                if self.should_skip_step_fn and self.should_skip_step_fn():
-                    return
-
-                self.db.add_file(file_hash)
-                self.db.add_perceptual_hash(perceptual_hash)
-                self.db.associate_file_with_perceptual_hash(file_hash, perceptual_hash)
-                self.db.execute(
-                    "DELETE FROM phashed_file_queue WHERE file_hash = :file_hash AND phash = :phash",
-                    {"file_hash": file_hash, "phash": perceptual_hash},
-                )
-                if self.diagnostics:
-                    self.diagnostics.progress(tree_files_inserted=pbar.n + 1, total_files=pbar.total)
-                processed_count += 1
-                # Commit periodically to save progress in case something fails.
-                COMMIT_BATCH_SIZE = 64
-                if processed_count % COMMIT_BATCH_SIZE == 0:
-                    self.db.commit()
-                pbar.update(1)
-                if self.diagnostics:
-                    self.diagnostics.progress(tree_files_inserted=pbar.n, total_files=pbar.total)
-                if self.update_progress_callback:
-                    self.update_progress_callback(BuildingSearchTreeProgress(complete=pbar.n, total=pbar.total))
-            if self.update_progress_callback:
-                self.update_progress_callback(BuildingSearchTreeProgress(complete=len(results), total=len(results)))
-
-    def run_maintenance(self):
-        """Run maintenance, if needed."""
-        from .db import vptree
-
-        # TODO: Currently broken. If it's cancelled while running it will report all the branches as broken.
-        return
-        tree = vptree.VpTreeManager(self.db)
-
-        if tree.maintenance_due():
-            # TODO: Do further testing on this.
-            print("[blue]Running search tree maintenance...")
-            tree.maintain_tree()
-
     def _record_test_run_pair(self, file_a: str, file_b: str, score: float):
         if self.collect_test_run_pairs:
             pair = tuple(sorted((file_a, file_b)))
@@ -1548,157 +1493,39 @@ class HydrusVideoDeduplicator:
 
         Returns the number of similar file pairs found.
         """
-        if self.frame_index:
-            print("Searching the complete exact frame index.")
-            context = None
-            if self.submit_results or self.frame_index_persist_progress:
-                try:
-                    identity = service_context(self.client.client, self.client.client.api_url)
-                    context = hashlib.sha256(json.dumps(identity, sort_keys=True).encode("utf-8")).hexdigest()
-                except Exception as error:
-                    raise FrameIndexError(f"Could not identify the Hydrus client ({type(error).__name__}).") from None
+        print("Searching the complete exact frame index.")
+        context = None
+        if self.submit_results or self.frame_index_persist_progress:
+            try:
+                identity = service_context(self.client.client, self.client.client.api_url)
+                context = hashlib.sha256(json.dumps(identity, sort_keys=True).encode("utf-8")).hexdigest()
+            except Exception as error:
+                raise FrameIndexError(f"Could not identify the Hydrus client ({type(error).__name__}).") from None
 
-            self.db.commit()
-            if self.diagnostics:
-                self.diagnostics.progress(efi_search_started=True)
-            result = run_frame_index_search(
-                self.db.db_dir / self.db.db_name,
-                self.mark_videos_as_duplicates,
-                context=context,
-                threshold=self.similarity_threshold,
-                diagnostics=self.diagnostics,
-                should_skip=self.should_skip_step_fn,
-                progress=lambda complete, total: self.update_progress_callback(
-                    SearchingForDuplicatesProgress(complete=complete, total=total)
-                ) if self.update_progress_callback else None,
-                workers=self.frame_index_workers,
-                output_directory=self.log_directory,
-                record_pair=self._record_test_run_pair if self.collect_test_run_pairs else None,
-                submission_enabled=self.submit_results,
-                persist_progress=self.frame_index_persist_progress,
-                progress_batch_size=self.frame_index_progress_batch_size,
-                batch_interval_seconds=self.frame_index_batch_interval_seconds,
-                acquire_lock=False,
+        self.db.commit()
+        if self.diagnostics:
+            self.diagnostics.progress(efi_search_started=True)
+        result = run_frame_index_search(
+            self.db.db_dir / self.db.db_name,
+            self.mark_videos_as_duplicates,
+            context=context,
+            threshold=self.similarity_threshold,
+            diagnostics=self.diagnostics,
+            should_skip=self.should_skip_step_fn,
+            progress=lambda complete, total: self.update_progress_callback(
+                SearchingForDuplicatesProgress(complete=complete, total=total)
+            ) if self.update_progress_callback else None,
+            workers=self.frame_index_workers,
+            output_directory=self.log_directory,
+            record_pair=self._record_test_run_pair if self.collect_test_run_pairs else None,
+            submission_enabled=self.submit_results,
+            persist_progress=self.frame_index_persist_progress,
+            progress_batch_size=self.frame_index_progress_batch_size,
+            batch_interval_seconds=self.frame_index_batch_interval_seconds,
+            acquire_lock=False,
+        )
+        if not result["complete"]:
+            raise FrameIndexError(
+                f"EFI search stopped ({result['status']}); see {result['report_directory']}"
             )
-            if not result["complete"]:
-                raise FrameIndexError(
-                    f"EFI search stopped ({result['status']}); see {result['report_directory']}"
-                )
-            return result["unique_pairs"]
-
-        from .db import vptree
-
-        tree = vptree.VpTreeManager(self.db)
-        search_threshold = vptree.fix_vpdq_similarity(self.similarity_threshold)
-
-        files = self.db.execute(
-            "SELECT hash_id FROM shape_search_cache WHERE searched_distance is NULL or searched_distance < :threshold",
-            {"threshold": search_threshold},
-        ).fetchall()
-        pending_hash_ids = {row[0] for row in files}
-        new_hash_ids = {
-            row[0]
-            for row in self.db.execute(
-                "SELECT hash_id FROM shape_search_cache WHERE searched_distance IS NULL"
-            ).fetchall()
-        }
-
-        # Previously completed queries do not normally run again when a video is
-        # added. Compare those old query hashes directly against only new hashes
-        # so old -> new matches are not missed.
-        new_phashes = []
-        for new_hash_id in new_hash_ids:
-            phash_id = self.db.get_phash_id_from_hash_id(new_hash_id)
-            if phash_id is not None:
-                phash = self.db.get_phash(phash_id)
-                file_hash = self.db.get_file_hash(new_hash_id)
-                if phash is not None and file_hash is not None:
-                    new_phashes.append((new_hash_id, phash, file_hash))
-
-        found_pairs = set()
-
-        def mark_pair_once(hash_a: str, hash_b: str) -> None:
-            pair = tuple(sorted((hash_a, hash_b)))
-            if pair in found_pairs:
-                return
-            found_pairs.add(pair)
-            self.hydlog.info(f'Similar files found: "{hash_a}" and "{hash_b}"')
-            self.mark_videos_as_duplicates(hash_a, hash_b)
-
-        # Complete old -> new coverage before any new file can be checkpointed.
-        # On cancellation or submission failure, the new files remain pending.
-        if new_phashes:
-            old_query_rows = self.db.execute(
-                "SELECT shape_search_cache.hash_id, shape_perceptual_hashes.phash, files.file_hash "
-                "FROM shape_search_cache "
-                "JOIN shape_perceptual_hash_map USING (hash_id) "
-                "JOIN shape_perceptual_hashes USING (phash_id) "
-                "JOIN files USING (hash_id) "
-                "WHERE searched_distance >= :threshold",
-                {"threshold": search_threshold},
-            ).fetchall()
-            with tqdm(
-                dynamic_ncols=True,
-                total=len(old_query_rows),
-                desc="Checking existing files against new hashes",
-                unit="file",
-                colour="BLUE",
-            ) as reverse_pbar:
-                for old_hash_id, old_phash, old_file_hash in old_query_rows:
-                    if old_hash_id in pending_hash_ids:
-                        reverse_pbar.update(1)
-                        continue
-                    for new_hash_id, new_phash, new_file_hash in new_phashes:
-                        if self.should_skip_step_fn and self.should_skip_step_fn():
-                            return len(found_pairs)
-                        if old_hash_id == new_hash_id:
-                            continue
-                        distance = vptree.calculate_distance(old_phash, new_phash)
-                        if distance <= search_threshold:
-                            score = max(0.0, min(100.0, 101.0 - distance))
-                            self._record_test_run_pair(old_file_hash, new_file_hash, score)
-                            mark_pair_once(old_file_hash, new_file_hash)
-                    reverse_pbar.update(1)
-
-        with tqdm(
-            dynamic_ncols=True, total=len(files), desc="Finding potential duplicates", unit="file", colour="BLUE"
-        ) as pbar:
-            processed_count = 0
-            for hash_id in files:
-                if self.update_progress_callback:
-                    self.update_progress_callback(SearchingForDuplicatesProgress(complete=pbar.n, total=pbar.total))
-                if self.should_skip_step_fn and self.should_skip_step_fn():
-                    # Stop searching, but still report the pairs found so far.
-                    break
-
-                hash_id = hash_id[0]
-                with self.diagnostics.operation("duplicate_search", hash_id=hash_id) if self.diagnostics else nullcontext():
-                    result = tree.search_file(hash_id, max_hamming_distance=search_threshold)
-                file_hash_a = self.db.get_file_hash(hash_id)
-                for similar_hash_id, distance in result:
-                    file_hash_b = self.db.get_file_hash(similar_hash_id)
-                    if hash_id != similar_hash_id:
-                        score = max(0.0, min(100.0, 101.0 - distance))
-                        self._record_test_run_pair(file_hash_a, file_hash_b, score)
-                        mark_pair_once(file_hash_a, file_hash_b)
-
-                # A no-submission run must leave these queries eligible for a live run.
-                if self.submit_results:
-                    self.db.execute(
-                        "UPDATE shape_search_cache SET searched_distance = ? WHERE hash_id = ?;",
-                        (search_threshold, hash_id),
-                    )
-
-                processed_count += 1
-                # Commit periodically to save progress in case something fails.
-                COMMIT_BATCH_SIZE = 64
-                if processed_count % COMMIT_BATCH_SIZE == 0:
-                    self.db.commit()
-
-                pbar.update(1)
-                if self.diagnostics:
-                    self.diagnostics.progress(videos_searched=pbar.n, total_videos=pbar.total)
-                if self.update_progress_callback:
-                    self.update_progress_callback(SearchingForDuplicatesProgress(complete=pbar.n, total=pbar.total))
-
-        return len(found_pairs)
+        return result["unique_pairs"]

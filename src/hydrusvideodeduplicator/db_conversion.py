@@ -119,7 +119,7 @@ def _build_efi_database(backup, working, output):
     converted.init_connection()
     try:
         with converted.conn:
-            converted.create_tables(efi=True)
+            converted.create_tables()
             converted.execute("ATTACH DATABASE ? AS legacy", (str(working),))
             for table, columns in (
                 ("files", "hash_id,file_hash"),

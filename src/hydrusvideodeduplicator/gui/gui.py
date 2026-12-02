@@ -24,7 +24,6 @@ if TYPE_CHECKING:
 
 from hydrusvideodeduplicator.client import (
     ClientAPIException,
-    FailedHVDClientConnection,
     create_client,
 )
 
@@ -35,12 +34,12 @@ from hydrusvideodeduplicator.config import (
     Config,
 )
 from hydrusvideodeduplicator.dedup_util import print_and_log
+from hydrusvideodeduplicator.frame_index_search import similarity_cutoff
 from hydrusvideodeduplicator.dedup import (
     HydrusVideoDeduplicator,
     DedupeProgress,
     NoneProgress,
     HashingProgress,
-    BuildingSearchTreeProgress,
     SearchingForDuplicatesProgress,
     DoneProgress,
 )
@@ -76,7 +75,6 @@ class Worker(QObject):
     dedupe_completed = Signal(str, Exception)
     test_api_connection_completed = Signal(APITestResult, Exception)
     db_stats_completed = Signal(DedupeDB.DatabaseStats)
-    reset_hydrus_potential_duplicates_completed = Signal(Exception)
     run_db_maintenance_completed = Signal(Exception, DedupeDB.DatabaseStats, DedupeDB.DatabaseStats)
 
     progress_updated = Signal(DedupeProgress)
@@ -222,28 +220,6 @@ class Worker(QObject):
             db_stats = DedupeDB.get_db_stats(self.db)
 
     @Slot()
-    def clear_search_cache_connection(self):
-        if self.db is None:
-            raise RuntimeError("Search cache connection attempted, but DB was not initialized.")
-
-        print_and_log(self.logger, "Clearing the search cache.")
-        self.db.begin_transaction()
-        with self.db.conn:
-            self.db.clear_search_cache()
-        print_and_log(self.logger, "Cleared the search cache.")
-
-    @Slot()
-    def clear_search_tree_connection(self):
-        if self.db is None:
-            raise RuntimeError("Search tree connection attempted, but DB was not initialized.")
-
-        print_and_log(self.logger, "Clearing the search tree.")
-        self.db.begin_transaction()
-        with self.db.conn:
-            self.db.clear_search_tree()
-        print_and_log(self.logger, "Cleared the search tree.")
-
-    @Slot()
     def db_stats(self):
         if self.db is None:
             raise RuntimeError("DB stats connection attempted, but DB was not initialized.")
@@ -252,38 +228,6 @@ class Worker(QObject):
             self.db_stats_completed.emit(db_stats)
         except Exception as exc:
             print_and_log(self.logger, f"Failed to get DB stats: {exc}.")
-
-    @Slot()
-    def reset_hydrus_potential_duplicates(self, request_params: HydrusRequestParameters):
-        print_and_log(self.logger, f"Connecting to Hydrus at {request_params.api_url}")
-        try:
-            hvdclient = create_client(
-                request_params.local_file_service_keys,
-                request_params.api_url,
-                request_params.api_key,
-                request_params.requests_ca_bundle,
-            )
-            api_version = hvdclient.get_api_version()
-            hydrus_api_version = hvdclient.get_hydrus_api_version()
-            print_and_log(self.logger, f"Dedupe API version: 'v{api_version}'")
-            print_and_log(self.logger, f"Hydrus API version: 'v{hydrus_api_version}'")
-            hvdclient.verify_permissions()
-            hvdclient.reset_potential_duplicates(
-                list(
-                    hvdclient.get_video_hashes(
-                        [
-                            "system:filetype=video, gif, apng",
-                            "system:has duration",
-                            "system:file service is not currently in trash",
-                        ]
-                    )
-                )
-            )
-        except (FailedHVDClientConnection, ClientAPIException, Exception) as exc:
-            print_and_log(self.logger, str(exc), logging.ERROR)
-            self.reset_hydrus_potential_duplicates_completed.emit(exc)
-        else:
-            self.reset_hydrus_potential_duplicates_completed.emit(None)
 
     @Slot()
     def run_db_maintenance(self):
@@ -317,9 +261,6 @@ class MainWindow(QWidget):
     test_api_connection_requested = Signal(HydrusRequestParameters)
     init_requested = Signal(logging.Logger, QSemaphore)
     init_db_requested = Signal(Path)
-    clear_search_tree_requested = Signal()
-    clear_search_cache_requested = Signal()
-    reset_hydrus_potential_duplicates_requested = Signal(HydrusRequestParameters)
     db_stats_requested = Signal()
     run_db_maintenance_requested = Signal()
 
@@ -413,8 +354,7 @@ class MainWindow(QWidget):
             text=str(self.config.similarity_threshold), placeholderText="REQUIRED: Similarity Threshold"
         )
         self.similarity_threshold_textbox.setToolTip(
-            """Approximately the percent similarity that two videos must be to be considered similar/duplicate.\n100% means videos must be extremely similar to be considered duplicates.\nMust be between 1 and 100.\n
-If you change this value you should clear the search cache. This isn't cleared automatically because the threshold of previous runs are not saved."""  # noqa: E501
+            "Minimum similarity from 1 to 100. EFI tracks the thresholds used by previous searches."
         )
         self.similarity_threshold_textbox.setMaximumHeight(38)
 
@@ -444,21 +384,6 @@ If you change this value you should clear the search cache. This isn't cleared a
         self.db_stats_btn = QPushButton("Database Statistics")
         self.db_stats_btn.setFixedHeight(40)
         self.db_stats_btn.clicked.connect(self.db_stats_callback)
-
-        self.clear_search_cache_btn = QPushButton("Clear Search Cache")
-        self.clear_search_cache_btn.setFixedHeight(40)
-        self.clear_search_cache_btn.clicked.connect(self.clear_search_cache_callback)
-
-        self.clear_search_tree_btn = QPushButton("Clear Search Tree")
-        self.clear_search_tree_btn.setFixedHeight(40)
-        self.clear_search_tree_btn.clicked.connect(self.clear_search_tree_callback)
-
-        self.reset_hydrus_potential_duplicates_btn = QPushButton("Reset Potential Duplicates Video Pairs")
-        self.reset_hydrus_potential_duplicates_btn.setToolTip(
-            "Reset potential duplicates video pairs in Hydrus. This will also clear your local video dedupe search cache."  # noqa: E501
-        )
-        self.reset_hydrus_potential_duplicates_btn.setFixedHeight(40)
-        self.reset_hydrus_potential_duplicates_btn.clicked.connect(self.reset_hydrus_potential_duplicates_btn_callback)
 
         self.run_db_maintenance_btn = QPushButton("Run Database Maintenance")
         self.run_db_maintenance_btn.setToolTip(
@@ -529,10 +454,7 @@ If you change this value you should clear the search cache. This isn't cleared a
         db_buttons_layout.setSpacing(10)
         db_buttons_layout.addWidget(self.db_stats_btn, 0, 0)
         db_buttons_layout.addWidget(self.test_api_connection_btn, 0, 1)
-        db_buttons_layout.addWidget(self.clear_search_cache_btn, 1, 0)
-        db_buttons_layout.addWidget(self.clear_search_tree_btn, 1, 1)
-        db_buttons_layout.addWidget(self.reset_hydrus_potential_duplicates_btn, 2, 0, 1, 2)
-        db_buttons_layout.addWidget(self.run_db_maintenance_btn, 3, 0, 1, 2)
+        db_buttons_layout.addWidget(self.run_db_maintenance_btn, 1, 0, 1, 2)
         db_buttons_layout.setColumnStretch(0, 1)
         db_buttons_layout.setColumnStretch(1, 1)
         layout.addLayout(db_buttons_layout)
@@ -556,9 +478,6 @@ If you change this value you should clear the search cache. This isn't cleared a
         self.worker.dedupe_completed.connect(self.dedupe_completed_callback)
         self.worker.test_api_connection_completed.connect(self.test_api_connection_completed)
         self.worker.db_stats_completed.connect(self.db_stats_completed)
-        self.worker.reset_hydrus_potential_duplicates_completed.connect(
-            self.reset_hydrus_potential_duplicates_completed
-        )
         self.worker.run_db_maintenance_completed.connect(self.run_db_maintenance_completed)
         self.worker.progress_updated.connect(self.progress_updated_callback)
         self.worker.db_upgrade_started.connect(self.db_upgrade_started_callback)
@@ -568,10 +487,7 @@ If you change this value you should clear the search cache. This isn't cleared a
         self.test_api_connection_requested.connect(self.worker.test_api_connection)
         self.init_requested.connect(self.worker.init)
         self.init_db_requested.connect(self.worker.init_db_connection)
-        self.clear_search_cache_requested.connect(self.worker.clear_search_cache_connection)
-        self.clear_search_tree_requested.connect(self.worker.clear_search_tree_connection)
         self.db_stats_requested.connect(self.worker.db_stats)
-        self.reset_hydrus_potential_duplicates_requested.connect(self.worker.reset_hydrus_potential_duplicates)
         self.run_db_maintenance_requested.connect(self.worker.run_db_maintenance)
 
         self.worker.moveToThread(self.worker_thread)
@@ -607,7 +523,8 @@ If you change this value you should clear the search cache. This isn't cleared a
                     QMessageBox.warning(
                         self,
                         "Still stopping",
-                        "The background operation has not stopped yet. Wait for it to finish, then close the window again.",
+                        "The background operation has not stopped yet. "
+                        "Wait for it to finish, then close the window again.",
                     )
                     return
         except RuntimeError:
@@ -627,11 +544,6 @@ If you change this value you should clear the search cache. This isn't cleared a
             percentage = int((progress.complete / progress.total * 100) if progress.total > 0 else 0)
             self.progress_label.setText(
                 f"Progress: <b>Perceptually hashing files</b><br/>{progress.complete} / {progress.total} files ({percentage}%)"  # noqa: E501
-            )
-        elif isinstance(progress, BuildingSearchTreeProgress):
-            percentage = int((progress.complete / progress.total * 100) if progress.total > 0 else 0)
-            self.progress_label.setText(
-                f"Progress: <b>Building search tree</b><br/>{progress.complete} / {progress.total} ({percentage}%)"
             )
         elif isinstance(progress, SearchingForDuplicatesProgress):
             percentage = int((progress.complete / progress.total * 100) if progress.total > 0 else 0)
@@ -739,29 +651,6 @@ If you change this value you should clear the search cache. This isn't cleared a
             result_msg,
         )
 
-    @ignore_after_close
-    def reset_hydrus_potential_duplicates_completed(self, result: Exception | None):
-        self.reset_hydrus_potential_duplicates_btn.setEnabled(True)
-        result_msg = (
-            "Resetting potential duplicates was successful!"
-            if result is None
-            else f"Resetting potential duplicates failed.\nError: {result}"
-        )
-        QMessageBox.information(
-            self,
-            "Reset Potential Duplicates Result",
-            result_msg,
-        )
-        if result is not None:
-            # Failed, don't clear search cache.
-            return
-
-        # Clear the search cache after resetting potential duplicates.
-        # It doesn't make sense to ever clear the potential duplicates on Hydrus without clearing the local
-        # search cache (unless you had another Video Dedupe instance or something like that). So in 99% of cases
-        # it makes sense to clear this.
-        self.clear_search_cache_requested.emit()
-
     def stats_to_string(self, db_stats: DedupeDB.DatabaseStats) -> str:
         return f"DB file size: {db_stats.file_size} bytes \nNumber of Perceptually Hashed Videos: {db_stats.num_videos}"
 
@@ -786,55 +675,8 @@ If you change this value you should clear the search cache. This isn't cleared a
             result_msg,
         )
 
-    def clear_search_cache_callback(self):
-        confirm_btn = QMessageBox.question(
-            self,
-            "Confirm Clear Search Cache",
-            "Are you sure you want to clear your search cache?",
-            buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            defaultButton=QMessageBox.StandardButton.No,
-        )
-
-        if confirm_btn == QMessageBox.StandardButton.Yes:
-            self.clear_search_cache_requested.emit()
-
-    def clear_search_tree_callback(self):
-        confirm_btn = QMessageBox.question(
-            self,
-            "Confirm Clear Search Tree",
-            "Are you sure you want to clear your search tree?",
-            buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            defaultButton=QMessageBox.StandardButton.No,
-        )
-
-        if confirm_btn == QMessageBox.StandardButton.Yes:
-            self.clear_search_tree_requested.emit()
-
     def db_stats_callback(self):
         self.db_stats_requested.emit()
-
-    def reset_hydrus_potential_duplicates_btn_callback(self):
-        request_params = self.get_hydrus_request_params()
-
-        if len(request_params.api_key) == 0 or len(request_params.api_url) == 0:
-            QMessageBox.warning(
-                self,
-                "ERROR",
-                "You must fill in the Hydrus API URL and Hydrus API key fields first.",
-            )
-            return
-
-        confirm_btn = QMessageBox.question(
-            self,
-            "Confirm Reset Potential Duplicates",
-            "Are you sure you want to reset your potential duplicates?\nThis will clear all pairs of videos marked as potential duplicates in Hydrus, and it will also clear your Hydrus Video Deduplicator search cache.",  # noqa: E501
-            buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            defaultButton=QMessageBox.StandardButton.No,
-        )
-
-        if confirm_btn == QMessageBox.StandardButton.Yes:
-            self.reset_hydrus_potential_duplicates_btn.setEnabled(False)
-            self.reset_hydrus_potential_duplicates_requested.emit(request_params)
 
     @ignore_after_close
     def db_stats_completed(self, db_stats: DedupeDB.DatabaseStats):
@@ -924,8 +766,7 @@ If you change this value you should clear the search cache. This isn't cleared a
             raise RuntimeError(
                 f"Invalid similarity threshold: '{self.similarity_threshold_textbox.text()}'. Must be a number."
             )
-        if similarity_threshold < 0.0 or similarity_threshold > 100.0:
-            raise RuntimeError(f"Invalid similarity threshold: '{similarity_threshold}'. Must be between 0 and 100.")
+        similarity_cutoff(similarity_threshold)
 
         # TODO: Validate the format of this. This should be a json string (or find a better UX way to input).
         custom_query = self.hydrus_query_textbox.text()

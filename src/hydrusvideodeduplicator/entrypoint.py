@@ -125,9 +125,6 @@ def main(
     verify_cert: Annotated[
         Optional[str], typer.Option(help="Path to TLS cert. This forces verification.")
     ] = config.requests_ca_bundle,
-    clear_search_tree: Annotated[
-        Optional[bool], typer.Option(help="Clear the search tree that tracks what files have already been compared.")
-    ] = False,
     clear_search_cache: Annotated[
         Optional[bool],
         typer.Option(
@@ -145,24 +142,47 @@ def main(
         Optional[Path], typer.Option(help="The directory to store the database used for dedupe.")
     ] = config.dedupe_database_dir,
     db_convert: Annotated[
-        bool, typer.Option("--db-convert", help="Back up and convert videohashes.sqlite to EFI format, then exit."),
+        bool,
+        typer.Option("--db-convert", help="Back up and convert videohashes.sqlite to EFI format, then exit."),
     ] = False,
     diagnostic_mode: Annotated[
         Optional[str],
         typer.Option("--diagnostic-mode", help="Diagnostic groups: time,cpu,mem,io (bare switch enables all four)."),
     ] = None,
-    trace: Annotated[Optional[int], typer.Option("--trace", help="Record detailed diagnostic events, capped at this count (bare switch: 100000).")] = None,
+    trace: Annotated[
+        Optional[int],
+        typer.Option("--trace", help="Record detailed diagnostic events, capped at this count (bare switch: 100000)."),
+    ] = None,
     diagnostics_interval: Annotated[float, typer.Option(help="Seconds between resource samples.")] = 2.0,
     log_path: Annotated[Optional[Path], typer.Option(help="Directory for diagnostic and test-run JSON files.")] = None,
     submit_results: Annotated[
         Optional[str],
-        typer.Option(help="Submit duplicate relationships to Hydrus: true or false. Defaults to true normally and false in test runs."),
+        typer.Option(
+            help="Submit duplicate relationships to Hydrus: true or false. "
+                 "Defaults to true normally and false in test runs."
+        ),
     ] = None,
-    test_run: Annotated[Optional[TestRunMode], typer.Option(help="Test mode: new, temp, or save. Duplicate submissions are disabled by default.")] = None,
-    use_vptree: Annotated[bool, typer.Option("--use-vptree", help="Use the legacy VP-tree search instead of the EFI default.")] = False,
-    frame_index_workers: Annotated[int, typer.Option(help="EFI worker count; negative values mean all but N logical CPUs.")] = -2,
-    efi_progress_batch_size: Annotated[int, typer.Option("--efi-progress-batch-size", help="EFI query collections to checkpoint together; interruptions may replay the unfinished batch.")] = 32,
-    batch_interval_seconds: Annotated[float, typer.Option("--batch-interval-seconds", help="Checkpoint completed EFI queries after this interval; checked after each collection finishes.")] = 1.0,
+    test_run: Annotated[
+        Optional[TestRunMode],
+        typer.Option(help="Test mode: new, temp, or save. Duplicate submissions are disabled by default."),
+    ] = None,
+    frame_index_workers: Annotated[
+        int, typer.Option(help="EFI worker count; negative values mean all but N logical CPUs.")
+    ] = -2,
+    efi_progress_batch_size: Annotated[
+        int,
+        typer.Option(
+            "--efi-progress-batch-size",
+            help="EFI query collections to checkpoint together; interruptions may replay the unfinished batch.",
+        ),
+    ] = 32,
+    batch_interval_seconds: Annotated[
+        float,
+        typer.Option(
+            "--batch-interval-seconds",
+            help="Checkpoint completed EFI queries after this interval; checked after each collection finishes.",
+        ),
+    ] = 1.0,
     verbose: Annotated[Optional[bool], typer.Option(help="Verbose logging")] = False,
     debug: Annotated[Optional[bool], typer.Option(hidden=True)] = False,
     gui: Annotated[  # This gui arg is unused, it's only here to show on --help. See run_main() for more info.
@@ -178,7 +198,9 @@ def main(
         if result.backup is None:
             print(f"Database already uses the current EFI format. {result.files:,} cached files verified.")
         else:
-            print(f"Converted database version {result.source_version} to EFI. {result.files:,} cached files preserved.")
+            print(
+                f"Converted database version {result.source_version} to EFI. {result.files:,} cached files preserved."
+            )
             print(f"Legacy database backup saved at {result.backup}")
         return 0
 
@@ -217,23 +239,22 @@ def main(
             else "Duplicate results will NOT be submitted to Hydrus."
         )
 
-    if not use_vptree:
-        try:
-            validate_frame_index_workers(frame_index_workers)
-        except FrameIndexError as error:
-            raise typer.BadParameter(str(error), param_hint="--frame-index-workers") from error
-        try:
-            similarity_cutoff(threshold)
-        except FrameIndexError as error:
-            raise typer.BadParameter(str(error), param_hint="--threshold") from error
-        try:
-            validate_progress_batch_size(efi_progress_batch_size)
-        except FrameIndexError as error:
-            raise typer.BadParameter(str(error), param_hint="--efi-progress-batch-size") from error
-        try:
-            validate_batch_interval_seconds(batch_interval_seconds)
-        except FrameIndexError as error:
-            raise typer.BadParameter(str(error), param_hint="--batch-interval-seconds") from error
+    try:
+        validate_frame_index_workers(frame_index_workers)
+    except FrameIndexError as error:
+        raise typer.BadParameter(str(error), param_hint="--frame-index-workers") from error
+    try:
+        similarity_cutoff(threshold)
+    except FrameIndexError as error:
+        raise typer.BadParameter(str(error), param_hint="--threshold") from error
+    try:
+        validate_progress_batch_size(efi_progress_batch_size)
+    except FrameIndexError as error:
+        raise typer.BadParameter(str(error), param_hint="--efi-progress-batch-size") from error
+    try:
+        validate_batch_interval_seconds(batch_interval_seconds)
+    except FrameIndexError as error:
+        raise typer.BadParameter(str(error), param_hint="--batch-interval-seconds") from error
 
     # CLI debug parameter sets log level to info or debug
     loglevel = logging.INFO
@@ -264,8 +285,8 @@ def main(
             log_directory = log_path if log_path is not None else dedup_database_dir / "logs"
             test_run_report_path = None
             if test_run is not None:
-                if clear_search_cache or clear_search_tree:
-                    raise typer.BadParameter("Search cache/tree clearing cannot be combined with --test-run.")
+                if clear_search_cache:
+                    raise typer.BadParameter("Search cache clearing cannot be combined with --test-run.")
                 test_run_report_path = prepare_test_database(dedup_database_dir, test_run)
             else:
                 DedupeDB.set_db_name("videohashes.sqlite")
@@ -307,9 +328,10 @@ def main(
                 print_and_log(logger, "Hydrus API URL is not set. Please set with '--api-url'.")
                 exit_from_failure()
 
-            minimum_threshold = 0.0 if use_vptree else 1.0
-            if threshold < minimum_threshold or threshold > 100.0:
-                print_and_log(logger, f"Invalid similarity threshold: {threshold}. Must be between {minimum_threshold:g} and 100.", logging.ERROR)
+            if threshold < 1.0 or threshold > 100.0:
+                print_and_log(
+                    logger, f"Invalid similarity threshold: {threshold}. Must be between 1 and 100.", logging.ERROR
+                )
                 exit_from_failure()
 
             # Client connection
@@ -373,20 +395,16 @@ def main(
                     f"Database filesize: {db_stats.file_size} bytes.",
                 )
 
-                if clear_search_tree or clear_search_cache:
+                if clear_search_cache:
                     db.begin_transaction()
                     with db.conn:
-                        if use_vptree:
-                            if clear_search_tree:
-                                db.clear_search_tree()
-                            if clear_search_cache:
-                                db.clear_search_cache()
-                        else:
-                            reset_frame_search_state(state_path_for(DedupeDB.get_db_file_path()))
+                        reset_frame_search_state(state_path_for(DedupeDB.get_db_file_path()))
                     print("[green] Cleared the selected search progress.")
 
             else:
-                print_and_log(logger, f"Database not found. Creating one at '{DedupeDB.get_db_file_path()}'", logging.INFO)
+                print_and_log(
+                    logger, f"Database not found. Creating one at '{DedupeDB.get_db_file_path()}'", logging.INFO
+                )
                 if not DedupeDB.get_db_dir().exists():
                     DedupeDB.create_db_dir()
                 db = DedupeDB.DedupeDb(DedupeDB.get_db_dir(), DedupeDB.get_db_name())
@@ -396,7 +414,7 @@ def main(
                 db.begin_transaction()
                 with db.conn:
                     with diagnostics.operation("database_create_schema") if diagnostics else nullcontext():
-                        db.create_tables(efi=not use_vptree)
+                        db.create_tables()
                 db_stats = DedupeDB.get_db_stats(db)
 
             deduper = HydrusVideoDeduplicator(
@@ -410,7 +428,6 @@ def main(
             deduper.diagnostics = diagnostics
             deduper.submit_results = submission_enabled
             deduper.collect_test_run_pairs = test_run is not None
-            deduper.frame_index = not use_vptree
             deduper.frame_index_workers = frame_index_workers
             deduper.frame_index_persist_progress = test_run is not None
             deduper.frame_index_progress_batch_size = efi_progress_batch_size

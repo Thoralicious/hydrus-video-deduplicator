@@ -65,11 +65,8 @@ class TestDedupeDB(unittest.TestCase):
                         ("version",),
                         ("files",),
                         ("phashed_file_queue",),
-                        ("shape_maintenance_branch_regen",),
                         ("shape_perceptual_hash_map",),
                         ("shape_perceptual_hashes",),
-                        ("shape_search_cache",),
-                        ("shape_vptree",),
                     ]
                 ),
             )
@@ -86,19 +83,8 @@ class TestDedupeDB(unittest.TestCase):
             expected_tables = {
                 "files": ["hash_id", "file_hash"],
                 "phashed_file_queue": ["file_hash", "phash"],
-                "shape_maintenance_branch_regen": ["phash_id"],
                 "shape_perceptual_hash_map": ["phash_id", "hash_id"],
                 "shape_perceptual_hashes": ["phash_id", "phash"],
-                "shape_search_cache": ["hash_id", "searched_distance"],
-                "shape_vptree": [
-                    "phash_id",
-                    "parent_id",
-                    "radius",
-                    "inner_id",
-                    "inner_population",
-                    "outer_id",
-                    "outer_population",
-                ],
             }
             for table, cols in expected_tables.items():
                 check_table_columns(table, cols)
