@@ -16,6 +16,7 @@ from typer.testing import CliRunner
 
 from hydrusvideodeduplicator import entrypoint
 from hydrusvideodeduplicator.db import DedupeDB, vptree
+from hydrusvideodeduplicator.db_lock import DatabaseBusyError, database_lock
 from hydrusvideodeduplicator.dedup import HydrusVideoDeduplicator
 from hydrusvideodeduplicator.frame_index_search import run_frame_index_search
 from hydrusvideodeduplicator.frame_index_state import FrameSearchState, state_path_for
@@ -384,6 +385,91 @@ def test_cli_only_collects_test_run_reports(database, monkeypatch, capsys, mode,
             "score_a_to_b": 100,
             "score_b_to_a": 50,
         }
+
+
+@pytest.mark.parametrize("clear_option", ["clear_search_cache", "clear_search_tree"])
+def test_busy_cli_preserves_search_state(database, monkeypatch, clear_option):
+    path = database.db_dir / database.db_name
+    digests = {"a" * 64: b"a", "b" * 64: b"b"}
+    with closing(FrameSearchState(state_path_for(path))) as state:
+        state.prepare(digests)
+        state.finish_query("test-client", list(digests), digests, 50)
+        state.acknowledge("test-client", "a" * 64, "b" * 64, digests)
+        before = list(state.connection.iterdump())
+    database_before = list(database.conn.iterdump())
+    connect = Mock()
+    monkeypatch.setattr(entrypoint, "create_client", connect)
+
+    with database_lock(path), pytest.raises(typer.Exit) as failure:
+        entrypoint.main(
+            api_key="review-dummy", dedup_database_dir=database.db_dir,
+            frame_index_workers=1, **{clear_option: True},
+        )
+
+    assert failure.value.exit_code == 1
+    connect.assert_not_called()
+    assert list(database.conn.iterdump()) == database_before
+    with closing(FrameSearchState(state_path_for(path))) as state:
+        assert list(state.connection.iterdump()) == before
+
+
+@pytest.mark.parametrize("mode", [entrypoint.TestRunMode.NEW, entrypoint.TestRunMode.TEMP])
+def test_busy_cli_preserves_test_database_and_report(database, monkeypatch, mode):
+    root = database.db_dir
+    target = root / "test-videohashes.sqlite"
+    target_state = state_path_for(target)
+    report = root / "logs" / "pairs.json"
+    report.parent.mkdir()
+    preserved = {target: b"existing test database", target_state: b"existing state", report: b"existing report"}
+    for path, content in preserved.items():
+        path.write_bytes(content)
+    monkeypatch.setattr(entrypoint, "create_client", Mock())
+
+    with database_lock(root / database.db_name), pytest.raises(typer.Exit) as failure:
+        entrypoint.main(
+            api_key="review-dummy", dedup_database_dir=root, test_run=mode, frame_index_workers=1,
+        )
+
+    assert failure.value.exit_code == 1
+    assert {path: path.read_bytes() for path in preserved} == preserved
+
+
+def test_cli_holds_lock_through_reset_and_deduplication(database, monkeypatch):
+    path = database.db_dir / database.db_name
+    digests = {"a" * 64: b"a"}
+    with closing(FrameSearchState(state_path_for(path))) as state:
+        state.prepare(digests)
+        state.finish_query("test-client", list(digests), digests, 50)
+    monkeypatch.setattr(entrypoint, "create_client", Mock(return_value=Mock()))
+
+    def deduplicate(deduper, skip_hashing, skip_search):
+        with pytest.raises(DatabaseBusyError), database_lock(path):
+            pytest.fail("CLI released its lock before deduplication")
+        with closing(FrameSearchState(state_path_for(path))) as state:
+            assert state.completed_at("test-client", 50) == set()
+        return 0
+
+    monkeypatch.setattr(HydrusVideoDeduplicator, "_deduplicate", deduplicate)
+    assert entrypoint.main(
+        api_key="review-dummy", dedup_database_dir=database.db_dir,
+        clear_search_cache=True, frame_index_workers=1,
+    ) == 0
+    with database_lock(path):
+        pass
+
+
+def test_cli_releases_lock_after_setup_failure(database, monkeypatch):
+    monkeypatch.setattr(entrypoint, "create_client", Mock(side_effect=RuntimeError("Setup failed")))
+    with pytest.raises(RuntimeError, match="Setup failed"):
+        entrypoint.main(api_key="review-dummy", dedup_database_dir=database.db_dir, frame_index_workers=1)
+    with database_lock(database.db_dir / database.db_name):
+        pass
+
+
+def test_library_deduplication_still_acquires_operation_lock(database):
+    deduper = make_deduper(database)
+    with database_lock(database.db_dir / database.db_name), pytest.raises(DatabaseBusyError):
+        deduper.deduplicate(skip_hashing=True)
 
 
 def test_cli_rejects_invalid_submission_option():

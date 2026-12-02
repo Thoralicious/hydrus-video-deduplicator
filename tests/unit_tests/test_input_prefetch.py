@@ -1,8 +1,12 @@
 from concurrent.futures import Future
 from pathlib import Path
 from threading import Event, Lock
+from unittest.mock import Mock
+
+import pytest
 
 import hydrusvideodeduplicator.dedup as dedup
+from hydrusvideodeduplicator.db import DedupeDB, vptree
 
 
 MIB = 1024**2
@@ -248,3 +252,87 @@ def test_balanced_path_uses_local_files_directly_without_prefetch(monkeypatch):
     assert result.success_hash_count == len(files)
     assert sorted(looked_up) == sorted(files)
     assert prepared == []
+
+
+@pytest.mark.parametrize("backend", ["software", "nvdec"])
+@pytest.mark.parametrize("error_type", [OSError, dedup.FailedPerceptualHashException])
+def test_balanced_local_failure_downloads_and_hashes_in_software(monkeypatch, backend, error_type):
+    hasher = dedup.FileHasher(object(), api=object())
+    local_path = Path("C:/videos/unavailable.mp4")
+    calls = []
+    download = Mock(return_value=b"downloaded video")
+
+    def hash_input(video_input, source, file_hash, *, decode_backend):
+        calls.append((video_input, source, decode_backend))
+        if isinstance(video_input, Path):
+            raise error_type("Local input failed")
+        return b"h" * 32
+
+    monkeypatch.setattr(hasher, "_phash_file", hash_input)
+    monkeypatch.setattr(hasher, "_fetch_file", download)
+
+    result = hasher._hash_resolved_input("file", local_path, "local_path", backend)
+
+    assert isinstance(result, dedup.PerceptuallyHashedFile)
+    assert result.perceptual_hash == b"h" * 32
+    download.assert_called_once_with("file")
+    assert calls[-1] == (b"downloaded video", "hydrus_http", "software")
+    assert len(calls) == (3 if backend == "nvdec" else 2)
+
+
+def test_balanced_http_failure_returns_api_error(monkeypatch):
+    hasher = dedup.FileHasher(object(), api=object())
+    error = dedup.HydrusApiException(RuntimeError("API unavailable"), transport_failure=True)
+    monkeypatch.setattr(hasher, "_phash_file", Mock(side_effect=OSError("Local input failed")))
+    monkeypatch.setattr(hasher, "_fetch_file", Mock(side_effect=error))
+    monkeypatch.setattr(dedup.time, "sleep", lambda _seconds: None)
+
+    result = hasher._hash_resolved_input("file", Path("C:/missing.mp4"), "local_path", "software")
+
+    assert isinstance(result, dedup.FailedPerceptuallyHashedFile)
+    assert result.exc is error
+
+
+def test_balanced_cancellation_preserves_current_batch_and_continues(monkeypatch, tmp_path):
+    files = ["a" * 64, "b" * 64]
+    database = DedupeDB.DedupeDb(tmp_path, "videohashes.sqlite")
+    database.init_connection()
+    vptree.TemporaryIntegerTableNameCache()
+    database.create_tables()
+    database.commit()
+    deduper = object.__new__(dedup.HydrusVideoDeduplicator)
+    deduper.client = FakeClient(dict.fromkeys(files, 8))
+    deduper.client.get_video_hashes = lambda _tags: files
+    deduper.db = database
+    deduper.job_count = 1
+    deduper.diagnostics = None
+    deduper.page_logger = None
+    deduper.update_progress_callback = None
+    deduper.search_tags = []
+    deduper.hydlog = Mock()
+    checks = 0
+
+    def interrupt_after_one_result():
+        nonlocal checks
+        checks += 1
+        if checks > 1:
+            raise KeyboardInterrupt
+        return False
+
+    deduper.should_skip_step_fn = interrupt_after_one_result
+    monkeypatch.setenv("HVD_CPU_GPU_DECODE_BALANCE", "1")
+    monkeypatch.setenv("HVD_CPU_DECODE_WORKERS", "1")
+    monkeypatch.setenv("HVD_NVDEC", "1")
+    monkeypatch.setenv("HVD_NVDEC_GPU_RESIDENT", "1")
+    monkeypatch.setattr(dedup, "input_buffer_budget", lambda: MIB)
+    monkeypatch.setattr(dedup.FileHasher, "_local_file_path", lambda *_args: Path("C:/video.mp4"))
+    monkeypatch.setattr(dedup.FileHasher, "_phash_file", lambda *_args, **_kwargs: b"h" * 32)
+    monkeypatch.setattr(dedup.Vpdq, "gpu_resident_route_decision", lambda _input: ("nvdec", None, {}))
+
+    try:
+        assert deduper._deduplicate(skip_hashing=False, skip_search=True) == 0
+        assert database.execute("SELECT COUNT(*) FROM phashed_file_queue").fetchone()[0] == 1
+        database.conn.rollback()
+        assert database.execute("SELECT COUNT(*) FROM phashed_file_queue").fetchone()[0] == 1
+    finally:
+        database.close()
