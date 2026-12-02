@@ -51,9 +51,15 @@ Coverage includes:
 - Normal-run and test-run submission defaults, explicit overrides, invalid values, and CLI messages.
 - Test-run JSON reports and disabled in-memory pair collection during normal runs.
 - EFI pending-pair thresholds, directional reports, and retries after failed submissions.
-- Legacy incremental-search cancellation, submission failures, and later submission after a dry run.
+- EFI incremental-search cancellation, submission failures, and later submission after a dry run.
+- Query-only and full state resets, including preservation of cached hashes and acknowledged submissions.
+- CLI startup rejection of legacy databases before API prompts, connections, or test-database copies.
 - Relative-path test-database copies and preservation of an existing test database when its source is missing.
 - Docker entrypoint argument parsing with and without hashing enabled (requires Bash).
+
+`tests/unit_tests/test_gui_efi.py` verifies GUI startup gates, operation locking, and reset success/failure behavior with mocked API calls. It requires the optional GUI dependencies and is skipped when they are unavailable. The offscreen GUI startup test in `test_regressions.py` also checks the restored controls.
+
+Historical-format fixtures remain for `--db-convert`: supported databases must be converted before normal CLI/GUI use. Tests verify preserved hashes, pending replacements, backups, rollback/recovery, and EFI searches after conversion.
 
 ---
 

@@ -25,7 +25,11 @@ from hydrusvideodeduplicator.client import (
 )
 from hydrusvideodeduplicator.config import Config
 from hydrusvideodeduplicator.db import DedupeDB
-from hydrusvideodeduplicator.db_conversion import convert_database
+from hydrusvideodeduplicator.db_conversion import (
+    DatabaseConversionError,
+    convert_database,
+    require_current_efi_database,
+)
 from hydrusvideodeduplicator.db_lock import DatabaseBusyError, database_lock
 from hydrusvideodeduplicator.dedup import HydrusVideoDeduplicator, configure_input_buffer_budget
 from hydrusvideodeduplicator.dedup_util import print_and_log
@@ -128,7 +132,7 @@ def main(
     clear_search_cache: Annotated[
         Optional[bool],
         typer.Option(
-            help="Clear the search cache that tracks what files have been compared with a given similarity threshold."
+            help="Clear EFI query progress, pending matches, and submission history before running again."
         ),
     ] = False,
     failed_page_name: Annotated[
@@ -278,9 +282,11 @@ def main(
     try:
         with ExitStack() as cleanup:
             cleanup.enter_context(database_lock(dedup_database_dir / "videohashes.sqlite"))
-            if (dedup_database_dir / DedupeDB.CONVERSION_RECEIPT_FILENAME).exists():
-                print("Database conversion is incomplete. Run --db-convert to recover it.")
-                raise typer.Exit(code=1)
+            if (
+                test_run is not TestRunMode.NEW
+                or (dedup_database_dir / DedupeDB.CONVERSION_RECEIPT_FILENAME).exists()
+            ):
+                require_current_efi_database(dedup_database_dir / "videohashes.sqlite")
             DedupeDB.set_db_dir(dedup_database_dir)
             log_directory = log_path if log_path is not None else dedup_database_dir / "logs"
             test_run_report_path = None
@@ -359,31 +365,6 @@ def main(
                 with diagnostics.operation("database_open") if diagnostics else nullcontext():
                     db.init_connection()
                     cleanup.callback(db.close)
-                # Upgrade the database before doing anything.
-                db.begin_transaction()
-                db_upgraded = False
-                with db.conn:
-                    with diagnostics.operation("database_upgrade") if diagnostics else nullcontext():
-                        db_upgraded = db.upgrade_db()
-                # Vacuum DB after a successful database upgrade. This can reduce space by 1/2 in cases of large
-                # db migrations.
-                if db_upgraded:
-                    print_and_log(
-                        logger,
-                        "Database upgraded, vacuuming to save space.",
-                    )
-                    db_stats = DedupeDB.get_db_stats(db)
-                    print_and_log(
-                        logger,
-                        f"Database filesize before vacuum: {db_stats.file_size} bytes.",
-                    )
-                    with diagnostics.operation("database_vacuum") if diagnostics else nullcontext():
-                        db.vacuum()
-                    db_stats = DedupeDB.get_db_stats(db)
-                    print_and_log(
-                        logger,
-                        f"Database filesize after vacuum: {db_stats.file_size} bytes.",
-                    )
                 db_stats = DedupeDB.get_db_stats(db)
 
                 print_and_log(
@@ -396,10 +377,8 @@ def main(
                 )
 
                 if clear_search_cache:
-                    db.begin_transaction()
-                    with db.conn:
-                        reset_frame_search_state(state_path_for(DedupeDB.get_db_file_path()))
-                    print("[green] Cleared the selected search progress.")
+                    reset_frame_search_state(state_path_for(DedupeDB.get_db_file_path()))
+                    print("[green] Cleared EFI query progress, pending matches, and submission history.")
 
             else:
                 print_and_log(
@@ -460,7 +439,7 @@ def main(
                     report_path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
 
             return num_similar_pairs
-    except DatabaseBusyError as error:
+    except (DatabaseBusyError, DatabaseConversionError, DedupeDB.DedupeDbException, sqlite3.DatabaseError) as error:
         print(f"Database operation stopped: {error}")
         raise typer.Exit(code=1) from None
 

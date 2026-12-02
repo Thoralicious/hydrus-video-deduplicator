@@ -1,4 +1,4 @@
-"""Cross-platform advisory lock shared by this version's CLI operations."""
+"""Cross-platform advisory lock shared by database operations."""
 
 from contextlib import contextmanager
 from pathlib import Path
@@ -28,7 +28,7 @@ def database_lock(database: Path):
 
                 fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as error:
-            raise DatabaseBusyError("Another CLI operation is using this database folder.") from error
+            raise DatabaseBusyError("Another operation is using this database folder.") from error
         try:
             yield
         finally:

@@ -96,7 +96,9 @@ def run_cli(directory):
 
 
 @pytest.mark.parametrize("version", ["unversioned", "0.6.0", "0.7.0", "0.9.0", "0.10.0", __about__.__version__])
-def test_legacy_database_upgrades_and_searches_without_rehashing(tmp_path, monkeypatch, version):
+def test_converted_legacy_database_searches_without_rehashing(tmp_path, monkeypatch, version):
+    from hydrusvideodeduplicator.db_conversion import convert_database
+
     path = tmp_path / "videohashes.sqlite"
     create_legacy_database(path, version)
     client = mock_client(monkeypatch)
@@ -108,6 +110,7 @@ def test_legacy_database_upgrades_and_searches_without_rehashing(tmp_path, monke
                 expected[(file_a, file_b)] = score
     pair_count = len({tuple(sorted(pair)) for pair in expected})
 
+    convert_database(path)
     assert run_cli(tmp_path) == pair_count
 
     observed = {}
@@ -156,6 +159,8 @@ def test_failed_legacy_conversion_rolls_back_all_hash_changes(tmp_path):
 
 
 def test_efi_search_uses_hash_data_after_legacy_tree_tables_are_removed(tmp_path, monkeypatch):
+    from hydrusvideodeduplicator.db_conversion import convert_database
+
     path = tmp_path / "videohashes.sqlite"
     create_legacy_database(path, __about__.__version__)
     with closing(sqlite3.connect(path)) as connection:
@@ -166,4 +171,5 @@ def test_efi_search_uses_hash_data_after_legacy_tree_tables_are_removed(tmp_path
         """)
     mock_client(monkeypatch)
 
+    convert_database(path)
     assert run_cli(tmp_path) == 6

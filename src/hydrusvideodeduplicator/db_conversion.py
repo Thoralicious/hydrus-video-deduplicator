@@ -29,8 +29,8 @@ class ConversionResult:
     backup: Path | None = None
 
 
-def _inspect(connection):
-    if connection.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+def _inspect(connection, *, check_integrity=True):
+    if check_integrity and connection.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
         raise DatabaseConversionError("Database integrity check failed.")
     tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if "version" in tables:
@@ -52,6 +52,28 @@ def _inspect(connection):
         raise DatabaseConversionError(f"Unsupported EFI schema version {schema_version}.")
     current = (application_id == DedupeDB.EFI_APPLICATION_ID and version == __version__)
     return version, current
+
+
+def require_current_efi_database(database: Path):
+    """Check startup markers without modifying a database or scanning its hashes.
+
+    The caller holds the database operation lock. Missing databases can be created
+    normally, but interrupted conversions must be recovered first.
+    """
+    database = database.resolve()
+    command = f'--db-convert --dedup-database-dir "{database.parent}"'
+    if (database.parent / DedupeDB.CONVERSION_RECEIPT_FILENAME).exists():
+        raise DatabaseConversionError(f"Database conversion is incomplete. Run {command} to recover it.")
+    if not database.exists():
+        return
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as connection:
+        version, current = _inspect(connection, check_integrity=False)
+        if not current:
+            raise DatabaseConversionError(f"Database version {version} requires conversion. Run {command} first.")
+        tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        expected = {"version", "files", "shape_perceptual_hashes", "shape_perceptual_hash_map", "phashed_file_queue"}
+        if not expected <= tables:
+            raise DatabaseConversionError("EFI database tables are missing. Retain the database for inspection.")
 
 
 def _validate_hashes(connection):

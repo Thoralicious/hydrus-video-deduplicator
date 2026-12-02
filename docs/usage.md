@@ -36,9 +36,26 @@ python -m hydrusvideodeduplicator --db-convert --dedup-database-dir "path/to/dat
 
 Conversion runs offline and exits when finished. HVD checks the stored application version and EFI schema markers. Unmarked databases, including older databases already used with EFI, follow the legacy conversion path.
 
+Normal CLI and GUI startup check these markers before connecting to Hydrus. Close the GUI and run `--db-convert` when conversion is required. Conversion is the supported upgrade path for legacy databases. `--test-run new` can start a fresh disposable database without converting the live database.
+
 The original database and its SQLite companion files move into `db_backup/<timestamp-id>/` inside the database folder. Existing EFI search-state files move into the same backup. HVD upgrades a working copy and creates a validated EFI `videohashes.sqlite` containing the cached hashes and pending hash queue. Videos retain their existing hashes. The next search starts fresh EFI coverage.
 
 Running the command again verifies a current EFI database. Conversion failures restore the original files. An interrupted file move is recovered on the next `--db-convert` invocation.
+
+## Reset EFI searches
+
+EFI tracks query coverage by similarity threshold and retains acknowledged Hydrus submissions. Changing the threshold does not require a reset. Adding videos makes EFI compare existing cached videos against the new hashes.
+
+The GUI provides two reset controls:
+
+| Control | Effect |
+| --- | --- |
+| Reset search progress | Clears completed-query coverage. Keeps cached hashes, pending matches, and acknowledged submissions, so previously submitted pairs are not sent again. |
+| Reset Hydrus potential duplicates | Resets potential pairs for eligible videos in Hydrus. After success, clears local query coverage, pending matches, and submission history so a later search can submit those pairs again. Keeps cached hashes. |
+
+Both controls hold the database operation lock. A busy database prevents the reset before API calls or state changes. If a Hydrus request fails, local state is retained.
+
+The CLI option `--clear-search-cache` keeps its full-reset behavior: it clears EFI query coverage, pending matches, and submission history before continuing the run. Use it after manually resetting potential duplicates in Hydrus when you want pairs submitted again. It keeps cached hashes and does not reset pairs in Hydrus itself. It cannot be combined with `--test-run`.
 
 ## NVIDIA hardware decode
 

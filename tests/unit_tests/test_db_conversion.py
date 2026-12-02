@@ -30,6 +30,63 @@ def effective_hashes(path):
 
 
 @pytest.mark.parametrize("version", ["unversioned", "0.6.0", "0.7.0", "0.9.0", "0.10.0", __about__.__version__])
+@pytest.mark.parametrize("mode", [None, entrypoint.TestRunMode.SAVE, entrypoint.TestRunMode.TEMP])
+def test_startup_rejects_legacy_before_api_prompt_or_test_copy(tmp_path, monkeypatch, capsys, version, mode):
+    database = tmp_path / "videohashes.sqlite"
+    create_legacy_database(database, version)
+    original = database.read_bytes()
+    existing_test = tmp_path / "test-videohashes.sqlite"
+    existing_test.write_bytes(b"keep existing test database")
+    connect = Mock(side_effect=AssertionError("Hydrus connection attempted"))
+    prompt = Mock(side_effect=AssertionError("API key prompt attempted"))
+    monkeypatch.setattr(entrypoint, "create_client", connect)
+    monkeypatch.setattr(entrypoint.typer, "prompt", prompt)
+    monkeypatch.setattr(entrypoint.config, "hydrus_api_key", None)
+
+    with pytest.raises(typer.Exit) as error:
+        entrypoint.main(api_key=None, dedup_database_dir=tmp_path, test_run=mode, frame_index_workers=1)
+
+    assert error.value.exit_code == 1
+    assert "--db-convert" in capsys.readouterr().out
+    connect.assert_not_called()
+    prompt.assert_not_called()
+    assert database.read_bytes() == original
+    assert existing_test.read_bytes() == b"keep existing test database"
+    assert not (tmp_path / "db_backup").exists()
+    assert not (tmp_path / "logs").exists()
+
+
+@pytest.mark.parametrize("marker", ["future_app", "foreign_app", "future_schema", "missing_table", "invalid_version"])
+def test_startup_rejects_invalid_efi_markers_before_api(tmp_path, monkeypatch, marker):
+    db = DedupeDB.DedupeDb(tmp_path, "videohashes.sqlite")
+    db.init_connection()
+    try:
+        with db.conn:
+            db.create_tables()
+            if marker == "future_app":
+                db.execute("UPDATE version SET version='999.0.0'")
+            elif marker == "foreign_app":
+                db.execute("PRAGMA application_id=123")
+            elif marker == "future_schema":
+                db.execute("PRAGMA user_version=999")
+            elif marker == "invalid_version":
+                db.execute("UPDATE version SET version='invalid'")
+            else:
+                db.execute("DROP TABLE files")
+    finally:
+        db.close()
+    original = (tmp_path / "videohashes.sqlite").read_bytes()
+    connect = Mock()
+    monkeypatch.setattr(entrypoint, "create_client", connect)
+
+    with pytest.raises(typer.Exit):
+        entrypoint.main(api_key="test", dedup_database_dir=tmp_path, frame_index_workers=1)
+
+    connect.assert_not_called()
+    assert (tmp_path / "videohashes.sqlite").read_bytes() == original
+
+
+@pytest.mark.parametrize("version", ["unversioned", "0.6.0", "0.7.0", "0.9.0", "0.10.0", __about__.__version__])
 def test_conversion_preserves_hashes_and_original_backup(tmp_path, monkeypatch, version):
     database = tmp_path / "videohashes.sqlite"
     create_legacy_database(database, version)

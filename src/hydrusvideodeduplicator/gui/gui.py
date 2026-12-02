@@ -29,6 +29,9 @@ from hydrusvideodeduplicator.client import (
 
 import logging
 from hydrusvideodeduplicator.db import DedupeDB
+from hydrusvideodeduplicator.db_conversion import require_current_efi_database
+from hydrusvideodeduplicator.db_lock import database_lock
+from hydrusvideodeduplicator.frame_index_state import reset_frame_search_state, state_path_for
 from hydrusvideodeduplicator.__about__ import __version__
 from hydrusvideodeduplicator.config import (
     Config,
@@ -79,13 +82,13 @@ class Worker(QObject):
 
     progress_updated = Signal(DedupeProgress)
 
-    db_upgrade_started = Signal()
-    db_upgrade_completed = Signal(Exception)
+    db_initialized = Signal(Exception)
+    reset_completed = Signal(str, Exception)
 
     db: DedupeDB.DedupeDb | None = None
     logger: logging.Logger
 
-    @Slot(logging.Logger)
+    @Slot(logging.Logger, QSemaphore)
     def init(self, logger: logging.Logger, should_skip_step_semaphore: QSemaphore):
         self.logger = logger
         self.should_skip_step_semaphore = should_skip_step_semaphore
@@ -96,45 +99,53 @@ class Worker(QObject):
     def should_skip_step(self) -> bool:
         return self.should_skip_step_semaphore.available() == 0
 
-    @Slot(int)
+    def database_path(self) -> Path:
+        if self.db is None:
+            raise RuntimeError("Database is unavailable. Resolve the database startup error before continuing.")
+        return self.db.db_dir / self.db.db_name
+
+    @Slot(HydrusRequestParameters, DedupeParameters)
     def dedupe_connection(self, request_params: HydrusRequestParameters, dedupe_params: DedupeParameters):
-        print_and_log(self.logger, f"Connecting to Hydrus at {request_params.api_url}")
         try:
-            hvdclient = create_client(
-                request_params.local_file_service_keys,
-                request_params.api_url,
-                request_params.api_key,
-                request_params.requests_ca_bundle,
-            )
-            api_version = hvdclient.get_api_version()
-            hydrus_api_version = hvdclient.get_hydrus_api_version()
-            print_and_log(self.logger, f"Dedupe API version: 'v{api_version}'")
-            print_and_log(self.logger, f"Hydrus API version: 'v{hydrus_api_version}'")
-            hvdclient.verify_permissions()
+            with database_lock(self.database_path()):
+                require_current_efi_database(self.database_path())
+                print_and_log(self.logger, f"Connecting to Hydrus at {request_params.api_url}")
+                hvdclient = create_client(
+                    request_params.local_file_service_keys,
+                    request_params.api_url,
+                    request_params.api_key,
+                    request_params.requests_ca_bundle,
+                )
+                api_version = hvdclient.get_api_version()
+                hydrus_api_version = hvdclient.get_hydrus_api_version()
+                print_and_log(self.logger, f"Dedupe API version: 'v{api_version}'")
+                print_and_log(self.logger, f"Hydrus API version: 'v{hydrus_api_version}'")
+                hvdclient.verify_permissions()
 
-            deduper = HydrusVideoDeduplicator(
-                self.db,
-                client=hvdclient,
-                similarity_threshold=dedupe_params.similarity_threshold,
-                job_count=dedupe_params.job_count,
-                failed_page_name=dedupe_params.failed_page_name,
-                custom_query=dedupe_params.custom_query,
-                update_progress_callback=self.update_progress,
-                should_skip_step_fn=self.should_skip_step,
-            )
+                deduper = HydrusVideoDeduplicator(
+                    self.db,
+                    client=hvdclient,
+                    similarity_threshold=dedupe_params.similarity_threshold,
+                    job_count=dedupe_params.job_count,
+                    failed_page_name=dedupe_params.failed_page_name,
+                    custom_query=dedupe_params.custom_query,
+                    update_progress_callback=self.update_progress,
+                    should_skip_step_fn=self.should_skip_step,
+                )
 
-            if dedupe_params.debug:
-                deduper.hydlog.setLevel(logging.DEBUG)
-                deduper._DEBUG = True
+                if dedupe_params.debug:
+                    deduper.hydlog.setLevel(logging.DEBUG)
+                    deduper._DEBUG = True
 
-            num_similar_pairs = deduper.deduplicate(
-                skip_hashing=dedupe_params.skip_hashing,
-            )
+                num_similar_pairs = deduper.deduplicate(
+                    skip_hashing=dedupe_params.skip_hashing,
+                    acquire_lock=False,
+                )
             self.dedupe_completed.emit(f"{num_similar_pairs}", None)
         except Exception as exc:
             self.dedupe_completed.emit(None, exc)
 
-    @Slot()
+    @Slot(HydrusRequestParameters)
     def test_api_connection(self, request_params: HydrusRequestParameters):
         # Client connection
         print_and_log(self.logger, f"Connecting to Hydrus at {request_params.api_url}")
@@ -154,70 +165,72 @@ class Worker(QObject):
         except Exception as exc:
             self.test_api_connection_completed.emit(None, exc)
 
-    @Slot()
+    @Slot(Path)
     def init_db_connection(self, db_dir: Path):
         if self.db is not None:
-            # TODO: Check if transaction is in progress before closing?
             self.db.close()
-
-        DedupeDB.set_db_dir(db_dir)
-        if DedupeDB.does_db_exist():
-            try:
-                print_and_log(self.logger, f"Found existing database at: '{DedupeDB.get_db_file_path()}'")
-                self.db = DedupeDB.DedupeDb(DedupeDB.get_db_dir(), DedupeDB.get_db_name())
+            self.db = None
+        path = db_dir / "videohashes.sqlite"
+        try:
+            with database_lock(path):
+                require_current_efi_database(path)
+                DedupeDB.set_db_dir(db_dir)
+                DedupeDB.set_db_name(path.name)
+                existed = path.exists()
+                self.db = DedupeDB.DedupeDb(db_dir, path.name)
                 self.db.init_connection()
-                # Upgrade the database before doing anything.
-                self.db.begin_transaction()
-                db_upgraded = False
-                if self.db.does_need_upgrade():
-                    self.db_upgrade_started.emit()
-                with self.db.conn:
-                    db_upgraded = self.db.upgrade_db()
-                # Vacuum DB after a successful database upgrade. This can reduce space by 1/2 in cases of large
-                # db migrations.
-                if db_upgraded:
-                    print_and_log(
-                        self.logger,
-                        "Database upgraded, vacuuming to save space.",
-                    )
-                    db_stats = DedupeDB.get_db_stats(self.db)
-                    print_and_log(
-                        self.logger,
-                        f"Database filesize before vacuum: {db_stats.file_size} bytes.",
-                    )
-                    self.db.vacuum()
-                    db_stats = DedupeDB.get_db_stats(self.db)
-                    print_and_log(
-                        self.logger,
-                        f"Database filesize after vacuum: {db_stats.file_size} bytes.",
-                    )
-                    self.db_upgrade_completed.emit(None)
-                db_stats = DedupeDB.get_db_stats(self.db)
-
-                print_and_log(
-                    self.logger,
-                    f"Database has {db_stats.num_videos} videos already perceptually hashed.",
-                )
-                print_and_log(
-                    self.logger,
-                    f"Database filesize: {db_stats.file_size} bytes.",
-                )
-            except Exception as exc:
-                print_and_log(self.logger, f"Database upgrade failed: {exc}")
+                if not existed:
+                    with self.db.conn:
+                        self.db.create_tables()
+                stats = DedupeDB.get_db_stats(self.db)
+                print_and_log(self.logger, f"Database has {stats.num_videos} videos already perceptually hashed.")
+        except Exception as exc:
+            if self.db is not None:
+                self.db.close()
                 self.db = None
-                self.db_upgrade_completed.emit(exc)
+            print_and_log(self.logger, f"Database initialization stopped: {exc}", logging.ERROR)
+            self.db_initialized.emit(exc)
         else:
-            print_and_log(
-                self.logger, f"Database not found. Creating one at '{DedupeDB.get_db_file_path()}'", logging.INFO
-            )
-            if not DedupeDB.get_db_dir().exists():
-                DedupeDB.create_db_dir()
-            self.db = DedupeDB.DedupeDb(DedupeDB.get_db_dir(), DedupeDB.get_db_name())
-            self.db.init_connection()
-            self.db.begin_transaction()
-            with self.db.conn:
-                self.db.create_tables()
-            db_stats = DedupeDB.get_db_stats(self.db)
+            self.db_initialized.emit(None)
+
+    @Slot()
+    def reset_search_progress(self):
+        try:
+            with database_lock(self.database_path()):
+                require_current_efi_database(self.database_path())
+                reset_frame_search_state(state_path_for(self.database_path()), queries_only=True)
+        except Exception as exc:
+            self.reset_completed.emit("queries", exc)
+        else:
+            self.reset_completed.emit("queries", None)
+
+    @Slot(HydrusRequestParameters)
+    def reset_hydrus_potential_duplicates(self, request_params: HydrusRequestParameters):
+        try:
+            with database_lock(self.database_path()):
+                require_current_efi_database(self.database_path())
+                client = create_client(
+                    request_params.local_file_service_keys,
+                    request_params.api_url,
+                    request_params.api_key,
+                    request_params.requests_ca_bundle,
+                )
+                client.verify_permissions()
+                hashes = list(
+                    client.get_video_hashes(
+                        [
+                            "system:filetype=video, gif, apng",
+                            "system:has duration",
+                            "system:file service is not currently in trash",
+                        ]
+                    )
+                )
+                client.reset_potential_duplicates(hashes)
+                reset_frame_search_state(state_path_for(self.database_path()))
+        except Exception as exc:
+            self.reset_completed.emit("hydrus", exc)
+        else:
+            self.reset_completed.emit("hydrus", None)
 
     @Slot()
     def db_stats(self):
@@ -235,9 +248,11 @@ class Worker(QObject):
             raise RuntimeError("DB maintenance was attempted, but DB was not initialized.")
 
         try:
-            stats_before = DedupeDB.get_db_stats(self.db)
-            self.db.vacuum()
-            stats_after = DedupeDB.get_db_stats(self.db)
+            with database_lock(self.database_path()):
+                require_current_efi_database(self.database_path())
+                stats_before = DedupeDB.get_db_stats(self.db)
+                self.db.vacuum()
+                stats_after = DedupeDB.get_db_stats(self.db)
         except Exception as exc:
             self.run_db_maintenance_completed.emit(exc, None, None)
         else:
@@ -263,10 +278,13 @@ class MainWindow(QWidget):
     init_db_requested = Signal(Path)
     db_stats_requested = Signal()
     run_db_maintenance_requested = Signal()
+    reset_search_progress_requested = Signal()
+    reset_hydrus_potential_duplicates_requested = Signal(HydrusRequestParameters)
 
     def __init__(self, logger: logging.Logger, config: Config):
         super().__init__()
         self._shutting_down = False
+        self._database_ready = False
         self.logger = logger
         self.config = config
 
@@ -385,6 +403,21 @@ class MainWindow(QWidget):
         self.db_stats_btn.setFixedHeight(40)
         self.db_stats_btn.clicked.connect(self.db_stats_callback)
 
+        self.reset_search_progress_btn = QPushButton("Reset search progress")
+        self.reset_search_progress_btn.setFixedHeight(40)
+        self.reset_search_progress_btn.setToolTip(
+            "Repeat completed searches while keeping pending matches and acknowledged Hydrus submissions."
+        )
+        self.reset_search_progress_btn.clicked.connect(self.reset_search_progress_callback)
+
+        self.reset_hydrus_potential_duplicates_btn = QPushButton("Reset Hydrus potential duplicates")
+        self.reset_hydrus_potential_duplicates_btn.setFixedHeight(40)
+        self.reset_hydrus_potential_duplicates_btn.setToolTip(
+            "Reset potential duplicate pairs for eligible videos in Hydrus. "
+            "After success, clear local query progress, pending matches, and submission history."
+        )
+        self.reset_hydrus_potential_duplicates_btn.clicked.connect(self.reset_hydrus_potential_duplicates_callback)
+
         self.run_db_maintenance_btn = QPushButton("Run Database Maintenance")
         self.run_db_maintenance_btn.setToolTip(
             "Run video dedupe database maintenance, including vacuuming your database to reduce its filesize.\nThis will temporarily require ~2x the disk space of the current db to complete.\nYou can view the db file size in the db stats"  # noqa: E501
@@ -454,7 +487,9 @@ class MainWindow(QWidget):
         db_buttons_layout.setSpacing(10)
         db_buttons_layout.addWidget(self.db_stats_btn, 0, 0)
         db_buttons_layout.addWidget(self.test_api_connection_btn, 0, 1)
-        db_buttons_layout.addWidget(self.run_db_maintenance_btn, 1, 0, 1, 2)
+        db_buttons_layout.addWidget(self.reset_search_progress_btn, 1, 0)
+        db_buttons_layout.addWidget(self.run_db_maintenance_btn, 1, 1)
+        db_buttons_layout.addWidget(self.reset_hydrus_potential_duplicates_btn, 2, 0, 1, 2)
         db_buttons_layout.setColumnStretch(0, 1)
         db_buttons_layout.setColumnStretch(1, 1)
         layout.addLayout(db_buttons_layout)
@@ -480,8 +515,8 @@ class MainWindow(QWidget):
         self.worker.db_stats_completed.connect(self.db_stats_completed)
         self.worker.run_db_maintenance_completed.connect(self.run_db_maintenance_completed)
         self.worker.progress_updated.connect(self.progress_updated_callback)
-        self.worker.db_upgrade_started.connect(self.db_upgrade_started_callback)
-        self.worker.db_upgrade_completed.connect(self.db_upgrade_completed_callback)
+        self.worker.db_initialized.connect(self.db_initialized_callback)
+        self.worker.reset_completed.connect(self.reset_completed_callback)
 
         self.dedupe_requested.connect(self.worker.dedupe_connection)
         self.test_api_connection_requested.connect(self.worker.test_api_connection)
@@ -489,6 +524,8 @@ class MainWindow(QWidget):
         self.init_db_requested.connect(self.worker.init_db_connection)
         self.db_stats_requested.connect(self.worker.db_stats)
         self.run_db_maintenance_requested.connect(self.worker.run_db_maintenance)
+        self.reset_search_progress_requested.connect(self.worker.reset_search_progress)
+        self.reset_hydrus_potential_duplicates_requested.connect(self.worker.reset_hydrus_potential_duplicates)
 
         self.worker.moveToThread(self.worker_thread)
 
@@ -496,8 +533,7 @@ class MainWindow(QWidget):
 
         self.current_progress = NoneProgress(None)
 
-        self.db_upgrade_dialog = None
-
+        self.set_database_controls_enabled(False)
         self.init_requested.emit(self.logger, self.should_skip_step_semaphore)
         self.init_db_requested.emit(self.config.dedupe_database_dir)
 
@@ -556,44 +592,71 @@ class MainWindow(QWidget):
             self.progress_label.setText("Unknown progress state.")
             assert False, f"Unknown progress state{type(progress)}"
 
+    def set_database_controls_enabled(self, enabled: bool):
+        enabled = enabled and self._database_ready
+        for button in (
+            self.deduplicate_btn,
+            self.db_stats_btn,
+            self.run_db_maintenance_btn,
+            self.reset_search_progress_btn,
+            self.reset_hydrus_potential_duplicates_btn,
+        ):
+            button.setEnabled(enabled)
+
     @ignore_after_close
-    def db_upgrade_started_callback(self):
-        db_upgrade_dialog = QMessageBox(
-            windowTitle="Upgrading database.",
-            text="Upgrading database. This may take up to a few minutes, depending on your DB size.",
+    def db_initialized_callback(self, error: Exception | None):
+        self._database_ready = error is None
+        self.set_database_controls_enabled(self._database_ready)
+        if error is not None:
+            QMessageBox.warning(self, "Database unavailable", str(error))
+
+    def reset_search_progress_callback(self):
+        answer = QMessageBox.question(
+            self,
+            "Reset search progress",
+            "Repeat completed searches? Cached hashes, pending matches, and acknowledged "
+            "Hydrus submissions will be kept. Previously submitted pairs will not be sent again.",
+            buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            defaultButton=QMessageBox.StandardButton.No,
         )
-        db_upgrade_dialog.setStandardButtons(QMessageBox.NoButton)
-        db_upgrade_dialog.setWindowFlags(Qt.Window | Qt.CustomizeWindowHint | Qt.WindowTitleHint)
-        db_upgrade_dialog.setStyleSheet(stylesheet.DARK_STYLESHEET)
-        self.db_upgrade_dialog = db_upgrade_dialog
-        self.db_upgrade_dialog.show()
+        if answer == QMessageBox.StandardButton.Yes:
+            self.set_database_controls_enabled(False)
+            self.reset_search_progress_requested.emit()
+
+    def reset_hydrus_potential_duplicates_callback(self):
+        params = self.get_hydrus_request_params()
+        if not params.api_key or not params.api_url:
+            QMessageBox.warning(self, "Missing connection", "Fill in the Hydrus API URL and API key first.")
+            return
+        answer = QMessageBox.question(
+            self,
+            "Reset Hydrus potential duplicates",
+            "Reset potential duplicate pairs for eligible videos in Hydrus? After Hydrus succeeds, "
+            "local query progress, pending matches, and submission history will be cleared. "
+            "Cached hashes will be kept. A later search can submit these pairs again.",
+            buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            defaultButton=QMessageBox.StandardButton.No,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self.set_database_controls_enabled(False)
+            self.reset_hydrus_potential_duplicates_requested.emit(params)
 
     @ignore_after_close
-    def db_upgrade_completed_callback(self, exc: Exception | None):
-        if exc is None:
-            self.db_upgrade_dialog.close()
-            self.db_upgrade_dialog = None
+    def reset_completed_callback(self, operation: str, error: Exception | None):
+        self.set_database_controls_enabled(True)
+        title = "Reset search progress" if operation == "queries" else "Reset Hydrus potential duplicates"
+        if error is not None:
+            QMessageBox.warning(self, title, f"Reset stopped.\n{error}")
         else:
-            if self.db_upgrade_dialog is None:
-                db_upgrade_dialog = QMessageBox(
-                    windowTitle="Upgrading database.",
-                    text="Upgrading database. This may take up to a few minutes, depending on your DB size.",
-                )
-                db_upgrade_dialog.setStandardButtons(QMessageBox.NoButton)
-                db_upgrade_dialog.setWindowFlags(Qt.Window | Qt.CustomizeWindowHint | Qt.WindowTitleHint)
-                db_upgrade_dialog.setStyleSheet(stylesheet.DARK_STYLESHEET)
-                self.db_upgrade_dialog = db_upgrade_dialog
-
-                self.db_upgrade_dialog.setText(
-                    f"An error occurred while upgrading your DB.\nThis should not have happened, but your DB is very likely still intact. If this error was NOT caused by running out of storage space during the migration, please see the Contact section in README.md on the github repo to report this issue.\nError: {exc}"  # noqa: E501
-                )
-                self.db_upgrade_dialog.show()
-
-            abort_button = self.db_upgrade_dialog.addButton(QMessageBox.Abort)
-            abort_button.clicked.connect(lambda: QApplication.instance().exit(1))
+            message = (
+                "Search progress was reset. Pending matches and acknowledged submissions were kept."
+                if operation == "queries"
+                else "Hydrus potential duplicates and local search state were reset."
+            )
+            QMessageBox.information(self, title, message)
 
     def dedupe_callback(self):
-        self.deduplicate_btn.setEnabled(False)
+        self.set_database_controls_enabled(False)
         request_params = self.get_hydrus_request_params()
         try:
             dedupe_params = self.get_dedupe_params()
@@ -603,7 +666,7 @@ class MainWindow(QWidget):
                 "ERROR",
                 f"Invalid parameters:\n{exc}",
             )
-            self.deduplicate_btn.setEnabled(True)
+            self.set_database_controls_enabled(True)
             return
 
         if len(request_params.api_key) == 0 or len(request_params.api_url) == 0:
@@ -612,14 +675,14 @@ class MainWindow(QWidget):
                 "ERROR",
                 "You must fill in the Hydrus API URL and Hydrus API key fields first.",
             )
-            self.deduplicate_btn.setEnabled(True)
+            self.set_database_controls_enabled(True)
             return
 
         self.dedupe_requested.emit(request_params, dedupe_params)
 
     @ignore_after_close
     def dedupe_completed_callback(self, dedupe_completed_result: str | None, exc: Exception | None):
-        self.deduplicate_btn.setEnabled(True)
+        self.set_database_controls_enabled(True)
         if isinstance(exc, ClientAPIException):
             error_text = exc.pretty_msg + "\n\nException:\n" + str(exc)
         else:
@@ -663,7 +726,7 @@ class MainWindow(QWidget):
     ):
         self.run_db_maintenance_dialog.close()
         self.run_db_maintenance_dialog = None
-        self.run_db_maintenance_btn.setEnabled(True)
+        self.set_database_controls_enabled(True)
         result_msg = (
             f"Database maintenance was successful!\n\nBefore Stats:\n{self.stats_to_string(before_stats)}\n\nAfter Stats:\n{self.stats_to_string(after_stats)}"  # noqa: E501
             if result is None
@@ -733,7 +796,7 @@ class MainWindow(QWidget):
             self.run_db_maintenance_dialog.setWindowFlags(Qt.Window | Qt.CustomizeWindowHint | Qt.WindowTitleHint)
             self.run_db_maintenance_dialog.setStyleSheet(stylesheet.DARK_STYLESHEET)
             self.run_db_maintenance_dialog.show()
-            self.run_db_maintenance_btn.setEnabled(False)
+            self.set_database_controls_enabled(False)
             self.run_db_maintenance_requested.emit()
 
     def get_hydrus_request_params(self) -> HydrusRequestParameters:

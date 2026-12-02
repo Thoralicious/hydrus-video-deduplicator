@@ -141,7 +141,9 @@ You can reset your potential duplicates in Hydrus in duplicates processing:
 
 ![Demonstration of how to reset potential duplicates in Hydrus](./img/reset_duplicates.png)
 
-Then, you should also reset your search cache with `--clear-search-cache` to search for duplicates from scratch.
+Then run with `--clear-search-cache` to clear local EFI query progress and submission history so matching pairs can be submitted again. Cached video hashes are kept. The GUI's **Reset Hydrus potential duplicates** control performs the Hydrus reset and clears local state after it succeeds.
+
+The GUI's **Reset search progress** control keeps acknowledged submissions and pending matches. Use it to repeat queries while retaining the record of pairs already sent to Hydrus. Changing the similarity threshold does not require clearing search progress.
 
 ---
 

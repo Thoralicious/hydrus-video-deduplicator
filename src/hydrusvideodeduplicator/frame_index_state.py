@@ -199,10 +199,16 @@ class FrameSearchState:
             ORDER BY hash_a,hash_b''', {'context': context, 'cutoff': cutoff}).fetchall()
 
 
-def reset_frame_search_state(path: Path):
+def reset_frame_search_state(path: Path, *, queries_only=False):
+    """Clear query coverage, optionally retaining pending and acknowledged pairs.
+
+    The caller holds the database operation lock. A full reset retains the cached
+    hashes and inventory while allowing duplicate relationships to be sent again.
+    """
     if not path.exists():
         return
     with closing(FrameSearchState(path)) as state, state.connection:
         state.connection.execute('DELETE FROM completed')
-        state.connection.execute('DELETE FROM submitted')
-        state.connection.execute('DELETE FROM pending')
+        if not queries_only:
+            state.connection.execute('DELETE FROM submitted')
+            state.connection.execute('DELETE FROM pending')

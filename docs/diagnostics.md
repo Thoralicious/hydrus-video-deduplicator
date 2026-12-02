@@ -38,8 +38,8 @@ Each diagnostic session uses a UTC timestamp and short unique ID in its filename
 | --- | --- |
 | `run-diagnostics-…` | Session start/end, overall stages, and watchdog startup issues. |
 | `hash-diagnostics-…` | Hydrus file selection, file access, download, decode/perceptual hashing, and hash-database writes. |
-| `efi-diagnostics-…` | Hash-cache fingerprinting and EFI index build/seal activity. Older tree-insertion stage names are also assigned to this phase. |
-| `search-diagnostics-…` | EFI queries, legacy comparisons, result reporting, and submission/database commits. |
+| `efi-diagnostics-…` | Hash-cache fingerprinting and EFI index build/seal activity. |
+| `search-diagnostics-…` | EFI queries, result reporting, and submission/database commits. |
 
 The `run` log has a matching `.summary.json` file. It includes per-stage totals and overall elapsed time when `time` is selected, plus paths to the phase logs and (when enabled) the resource log. Stage durations are inclusive: nested stages overlap, so do not add their durations together.
 

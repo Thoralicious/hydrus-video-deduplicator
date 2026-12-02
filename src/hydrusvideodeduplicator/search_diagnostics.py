@@ -93,8 +93,7 @@ class SearchDiagnostics:
             if operation in {"hydrus_file_selection", "hashing_and_queueing", "video_fetch_and_hash",
                              "video_download", "decode_and_perceptual_hash", "database_hash_queue_write"}:
                 return "hash"
-            if operation in {"search_tree_insertion", "tree_node_fetch", "tree_maintenance",
-                             "hash_cache_fingerprint", "frame_index_add", "frame_index_seal"}:
+            if operation in {"hash_cache_fingerprint", "frame_index_add", "frame_index_seal"}:
                 return "efi"
             if operation in {"duplicate_search", "video_search_and_reporting", "native_comparison",
                              "hydrus_relationship_submission", "frame_index_query", "exact_submission_commit",

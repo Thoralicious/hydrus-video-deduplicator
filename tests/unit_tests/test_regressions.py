@@ -19,7 +19,7 @@ from hydrusvideodeduplicator.db import DedupeDB
 from hydrusvideodeduplicator.db_lock import DatabaseBusyError, database_lock
 from hydrusvideodeduplicator.dedup import FileHasher, HydrusVideoDeduplicator
 from hydrusvideodeduplicator.frame_index_search import run_frame_index_search
-from hydrusvideodeduplicator.frame_index_state import FrameSearchState, state_path_for
+from hydrusvideodeduplicator.frame_index_state import FrameSearchState, reset_frame_search_state, state_path_for
 from hydrusvideodeduplicator.search_diagnostics import SearchDiagnostics
 
 
@@ -56,6 +56,45 @@ def exact_search(db, submit, threshold, **kwargs):
         output_directory=db.db_dir / "logs",
         **kwargs,
     )
+
+
+@pytest.mark.parametrize("queries_only", [True, False])
+def test_reset_preserves_inventory_and_only_clears_requested_state(database, queries_only):
+    path = database.db_dir / database.db_name
+    digests = {"a" * 64: b"a", "b" * 64: b"b", "c" * 64: b"c"}
+    with closing(FrameSearchState(state_path_for(path))) as state:
+        state.prepare(digests)
+        for context in ("client-one", "client-two"):
+            state.finish_query(context, list(digests), digests, 50)
+            state.acknowledge(context, "a" * 64, "b" * 64, digests)
+            state.record_pending(context, "a" * 64, "c" * 64, digests, 75)
+        before = {table: state.connection.execute(f"SELECT * FROM {table}").fetchall()
+                  for table in ("metadata", "inventory", "inventory_changes", "submitted", "pending")}
+    original_hashes = path.read_bytes()
+
+    with database_lock(path):
+        reset_frame_search_state(state_path_for(path), queries_only=queries_only)
+
+    assert path.read_bytes() == original_hashes
+    with closing(FrameSearchState(state_path_for(path))) as state:
+        assert state.connection.execute("SELECT COUNT(*) FROM completed").fetchone() == (0,)
+        for table, rows in before.items():
+            expected = [] if not queries_only and table in ("submitted", "pending") else rows
+            assert state.connection.execute(f"SELECT * FROM {table}").fetchall() == expected
+
+
+def test_query_reset_repeats_search_without_resubmitting_acknowledged_pairs(database):
+    for key in ("a" * 64, "b" * 64):
+        add_hashed(database, key, bytes(32))
+    database.commit()
+    submit = Mock()
+    assert exact_search(database, submit, 50)["submitted_pairs"] == 1
+    with database_lock(database.db_dir / database.db_name):
+        reset_frame_search_state(state_path_for(database.db_dir / database.db_name), queries_only=True)
+    result = exact_search(database, submit, 50)
+    assert result["completed_query_collections"] > 0
+    assert result["submitted_pairs"] == 0
+    submit.assert_called_once()
 
 
 def test_pending_pairs_respect_threshold_and_survive_for_later_submission(database):
@@ -322,7 +361,7 @@ def test_efi_pipeline_searches_new_hashes_directly_from_pending_queue(database, 
                       "phashed_file_queue"}
 
 
-def test_gui_starts_with_efi_database_and_without_reset_controls(tmp_path):
+def test_gui_starts_with_efi_database_and_efi_reset_controls(tmp_path):
     pytest.importorskip("PySide6.QtWidgets")
     script = """
 from contextlib import closing
@@ -331,10 +370,12 @@ from pathlib import Path
 import sqlite3
 import sys
 import time
-from PySide6.QtWidgets import QApplication, QPushButton
+from PySide6.QtWidgets import QApplication, QPushButton, QMessageBox
+from unittest.mock import Mock
 from hydrusvideodeduplicator.config import Config
 from hydrusvideodeduplicator.dedup import HashingProgress, SearchingForDuplicatesProgress, DoneProgress
 from hydrusvideodeduplicator.gui.gui import MainWindow
+from hydrusvideodeduplicator.gui import gui as gui_module
 
 app = QApplication([])
 config = Config._load({'DEDUP_DATABASE_DIR': sys.argv[1], 'HYDRUS_API_KEY': 'test'})
@@ -344,15 +385,48 @@ try:
     expected_tables = {'version', 'files', 'shape_perceptual_hashes', 'shape_perceptual_hash_map', 'phashed_file_queue'}
     deadline = time.monotonic() + 5
     tables = set()
-    while tables != expected_tables and time.monotonic() < deadline:
+    while (tables != expected_tables or not window._database_ready) and time.monotonic() < deadline:
         app.processEvents()
         if path.exists():
             with closing(sqlite3.connect(path)) as connection:
                 tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         time.sleep(.01)
     assert tables == expected_tables, tables
+    assert window._database_ready
     labels = [button.text() for button in window.findChildren(QPushButton)]
-    assert all('Clear Search' not in text and 'Reset Potential' not in text for text in labels), labels
+    assert 'Reset search progress' in labels and 'Reset Hydrus potential duplicates' in labels, labels
+    assert all('Tree' not in text and 'Clear Search' not in text for text in labels), labels
+    assert window.reset_search_progress_btn.isEnabled()
+    window.set_database_controls_enabled(False)
+    assert not window.reset_search_progress_btn.isEnabled()
+    assert not window.reset_hydrus_potential_duplicates_btn.isEnabled()
+    window.set_database_controls_enabled(True)
+    resets = []
+    window.worker.reset_completed.connect(lambda *result: resets.append(result))
+    QMessageBox.information = lambda *args, **kwargs: None
+    QMessageBox.question = lambda *args, **kwargs: QMessageBox.StandardButton.No
+    window.reset_search_progress_btn.click()
+    assert not resets and window.reset_search_progress_btn.isEnabled()
+    QMessageBox.question = lambda *args, **kwargs: QMessageBox.StandardButton.Yes
+    window.reset_search_progress_btn.click()
+    assert not window.reset_search_progress_btn.isEnabled()
+    deadline = time.monotonic() + 5
+    while (not resets or not window.reset_search_progress_btn.isEnabled()) and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(.01)
+    assert resets == [('queries', None)], resets
+    assert window.reset_search_progress_btn.isEnabled()
+    client = Mock()
+    client.get_video_hashes.return_value = ['a' * 64]
+    gui_module.create_client = lambda *args: client
+    window.reset_hydrus_potential_duplicates_btn.click()
+    deadline = time.monotonic() + 5
+    while (len(resets) < 2 or not window.reset_search_progress_btn.isEnabled()) and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(.01)
+    assert resets[-1] == ('hydrus', None), resets
+    client.reset_potential_duplicates.assert_called_once_with(['a' * 64])
+    assert window.reset_hydrus_potential_duplicates_btn.isEnabled()
     for progress in [HashingProgress(1, 2), SearchingForDuplicatesProgress(1, 2), DoneProgress(None)]:
         window.progress_updated_callback(progress)
     for threshold in ('0', 'nan', '101'):

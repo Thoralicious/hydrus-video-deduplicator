@@ -1,5 +1,15 @@
 # Development
 
+## Next major priority: CI repair
+
+After VP-tree removal is complete, fix the repository-wide CI failures before starting other major work:
+
+- Resolve Ruff lint and formatter failures across `src` and `tests` using the same commands as CI.
+- Update the VCR acceptance coverage for metadata requests introduced by HTTP prefetch and the EFI workflow.
+- Run the complete test command with the media/VCR fixtures, then verify the Python 3.12–3.14 matrix on Windows, Linux, and macOS. Cancelled matrix jobs still need completed runs.
+
+The [failing workflow](https://github.com/Thoralicious/hydrus-video-deduplicator/actions/runs/46825127925) tested `main` commit `bf88623`. Its Windows acceptance test lacked a recorded `/get_files/file_metadata` response, and its lint job reported 100 violations before the formatter step could run. The VP-tree removal branch also needs repository-wide lint and formatting cleanup. Passing focused tests does not establish that this workflow passes.
+
 ## Setup
 
 [Hatch](https://hatch.pypa.io/latest/) is the Python project manager for this project.
