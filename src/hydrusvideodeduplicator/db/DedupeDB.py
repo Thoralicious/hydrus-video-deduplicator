@@ -9,7 +9,6 @@ from pathlib import Path
 from rich import print
 
 from ..__about__ import __version__
-from .vptree import VpTreeManager
 
 
 dedupedblog = logging.getLogger("db")
@@ -229,6 +228,8 @@ class DedupeDb:
 
     def clear_search_cache(self):
         """Clear the search cache for all files."""
+        from .vptree import VpTreeManager
+
         tree = VpTreeManager(self)
         result = self.execute("SELECT hash_id FROM shape_search_cache").fetchall()
         if result:
@@ -292,6 +293,8 @@ class DedupeDb:
         Files can have identical perceptual hashes.
         This is not even that rare, e.g. a video that is all the same color.
         """
+        from .vptree import VpTreeManager
+
         hash_id = self.get_hash_id(file_hash)
 
         perceptual_hash_id = self.get_phash_id(perceptual_hash)
@@ -429,173 +432,10 @@ class DedupeDb:
         self.execute("VACUUM")
 
     def upgrade_db(self) -> bool:
-        """
-        Upgrade the db.
+        """Upgrade persisted hash data through the historical migration path."""
+        from .legacy_migrations import upgrade_legacy_database
 
-        Returns true if the DB needed to be upgraded and was upgraded.
-        """
-
-        # WARNING:
-        # If any functions change then upgrades may not work! We need to be careful about updating them and what we call. # noqa: E501
-        # An upgrade cutoff at some point to prevent bitrot is a good idea, which is what Hydrus does.
-
-        def print_upgrade(version: str, new_version: str):
-            print(f"Upgrading db from {version} to version {new_version}")
-
-        version = self.get_version()
-        if SemanticVersion(__version__) < SemanticVersion(version):
-            raise DedupeDbException(
-                f"""
-Database version {version} is newer than the installed hydrusvideodeduplicator version {__version__}.\
-\nPlease upgrade and try again. \
-\nSee documentation for how to upgrade: https://github.com/hydrusvideodeduplicator/hydrus-video-deduplicator/blob/main/docs/faq.md#how-to-update
-                """
-            )
-
-        if not self.does_need_upgrade():
-            return False
-
-        if SemanticVersion(version) < SemanticVersion("0.7.0"):
-            print_upgrade(version, "0.7.0")
-
-            # Create version table
-            self.execute("CREATE TABLE IF NOT EXISTS version (version TEXT)")
-            self.execute("INSERT INTO version (version) SELECT :version WHERE NOT EXISTS (SELECT 1 FROM version)",
-                         {"version": "0.6.0"})
-
-            # Create the vptree tables
-            self.execute(
-                "CREATE TABLE IF NOT EXISTS files ( hash_id INTEGER PRIMARY KEY, file_hash BLOB_BYTES UNIQUE )"
-            )
-            self.execute(
-                "CREATE TABLE IF NOT EXISTS shape_perceptual_hashes ( phash_id INTEGER PRIMARY KEY, phash BLOB_BYTES UNIQUE )"  # noqa: E501
-            )
-            self.execute(
-                "CREATE TABLE IF NOT EXISTS shape_perceptual_hash_map ( phash_id INTEGER, hash_id INTEGER, PRIMARY KEY ( phash_id, hash_id ) )"  # noqa: E501
-            )
-            self.execute(
-                "CREATE TABLE IF NOT EXISTS shape_vptree ( phash_id INTEGER PRIMARY KEY, parent_id INTEGER, radius INTEGER, inner_id INTEGER, inner_population INTEGER, outer_id INTEGER, outer_population INTEGER )"  # noqa: E501
-            )
-            # fmt: off
-            self.execute(
-                "CREATE TABLE IF NOT EXISTS shape_maintenance_branch_regen ( phash_id INTEGER PRIMARY KEY )"
-            )  # noqa: E501
-            # fmt: on
-            self.execute(
-                "CREATE TABLE IF NOT EXISTS shape_search_cache ( hash_id INTEGER PRIMARY KEY, searched_distance INTEGER )"  # noqa: E501
-            )
-
-            self.execute(
-                "CREATE TABLE IF NOT EXISTS phashed_file_queue ( file_hash BLOB_BYTES NOT NULL UNIQUE, phash BLOB_BYTES NOT NULL, PRIMARY KEY ( file_hash, phash ) )"  # noqa: E501
-            )
-
-            # Insert the files from the SqliteDict videos table into the hash queue.
-            old_videos_data = []
-            print(
-                "Migrating perceptually hashed videos from the old table.\n"
-                "This may take a bit, depending your db length."
-            )
-
-            from pickle import loads
-
-            for key, value in self.execute("SELECT key, value FROM videos"):
-                # I don't see why value could be None, but if it happens for whatever reason
-                # we just want to continue.
-                if value is None:
-                    continue
-                row = loads(bytes(value))  # this is decode function in SqliteDict
-                if "perceptual_hash" in row:
-                    video_hash = key
-                    old_videos_data.append((video_hash, row["perceptual_hash"]))
-                    # The farthest search index will not be moved.
-
-            for video_hash, perceptual_hash in old_videos_data:
-                # Add to phashed file queue
-                self.execute(
-                    "REPLACE INTO phashed_file_queue ( file_hash, phash ) VALUES ( :file_hash, :phash )",
-                    {"file_hash": video_hash, "phash": str(perceptual_hash)},
-                )
-
-            self.execute("UPDATE version SET version = :version", {"version": "0.7.0"})
-            # Note: We need to keep re-running get_version so that we can progressively upgrade.
-            version = self.get_version()
-
-        if SemanticVersion(version) < SemanticVersion("0.10.0"):
-            print_upgrade(version, "0.10.0")
-
-            print(
-                "Migrating perceptually hashed videos from the old format.\n"
-                "This may take a bit, depending your db length."
-            )
-
-            import json
-
-            def convert_old_vpdq_to_new(old_vpdq_phash_json: str) -> bytes:
-                """Convert <0.9.0 full vpdq hash (json) to 0.10.0 hash"""
-
-                # The old vpdq converted the hashes in reverse order. This has no effect on the similarity
-                # or anything, but it complicates code in the vpdq implementation, so I changed the order
-                # to the native byte order of the PDQ hash.
-                def reverse_byte_order(s: str):
-                    bytes_obj = bytes.fromhex(s)
-                    reversed_bytes = bytes_obj[::-1]
-                    return reversed_bytes.hex()
-
-                j = json.loads(old_vpdq_phash_json)
-                new_vpdq_hash_str = ""
-                for vpdq_feature in j:
-                    phash, feature_quality, frame_num = vpdq_feature.split(",")
-                    # Filtering hash quality is done during hashing starting in 0.10.0 instead of during similarity
-                    # comparison because there's no reason to store hashes which will never be used.
-                    if int(feature_quality) >= 31:
-                        new_vpdq_hash_str += reverse_byte_order(phash)
-
-                # In the uncommon scenario that all hashes have all been filtered out due to bad quality, then videos
-                # will compare as not similar to any other video (including itself, naturally). This matches the same
-                # behavior as the old algorithm where low quality hashes were filtered before similarity was calculated.
-
-                return bytes.fromhex(new_vpdq_hash_str)
-
-            # Metadata removal can make formerly distinct collections identical.
-            # Redirect their file mappings before removing a duplicate collection.
-            collections_merged = False
-            for phash_id, phash in self.execute("SELECT phash_id, phash FROM shape_perceptual_hashes").fetchall():
-                packed = convert_old_vpdq_to_new(phash)
-                existing_id = self.get_phash_id(packed)
-                if existing_id is None:
-                    self.execute("UPDATE shape_perceptual_hashes SET phash=? WHERE phash_id=?", (packed, phash_id))
-                else:
-                    self.execute("UPDATE OR IGNORE shape_perceptual_hash_map SET phash_id=? WHERE phash_id=?",
-                                 (existing_id, phash_id))
-                    self.execute("DELETE FROM shape_perceptual_hash_map WHERE phash_id=?", (phash_id,))
-                    self.execute("DELETE FROM shape_perceptual_hashes WHERE phash_id=?", (phash_id,))
-                    collections_merged = True
-
-            # Convert pending inputs before rebuilding any legacy tree entries.
-            for file_hash, phash in self.execute("SELECT file_hash, phash FROM phashed_file_queue").fetchall():
-                self.execute(
-                    "REPLACE INTO phashed_file_queue ( file_hash, phash ) VALUES ( :file_hash, :phash )",
-                    {"file_hash": file_hash, "phash": convert_old_vpdq_to_new(phash)},
-                )
-
-            if collections_merged:
-                # Tree links still refer to the old collection IDs. Keep queued
-                # replacements authoritative while scheduling a tree rebuild.
-                queued = self.execute("SELECT file_hash, phash FROM phashed_file_queue").fetchall()
-                self.clear_search_tree()
-                for file_hash, packed in queued:
-                    self.add_to_phashed_files_queue(file_hash, packed)
-
-            self.execute("UPDATE version SET version = :version", {"version": "0.10.0"})
-            # Note: We need to keep re-running get_version so that we can progressively upgrade.
-            version = self.get_version()
-
-        # No db changes in this case, just print a nice message that your DB is upgraded.
-        if SemanticVersion(version) < SemanticVersion(__version__):
-            print_upgrade(version, __version__)
-
-        self.set_version(__version__)
-        return True
+        return upgrade_legacy_database(self)
 
 
 class SemanticVersion:

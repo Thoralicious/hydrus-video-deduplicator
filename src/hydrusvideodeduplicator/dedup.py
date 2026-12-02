@@ -32,7 +32,7 @@ if TYPE_CHECKING:
 import hydrusvideodeduplicator.hydrus_api as hydrus_api
 
 from .client import HVDClient
-from .db import DedupeDB, vptree
+from .db import DedupeDB
 from .db_lock import DatabaseBusyError, database_lock
 from .frame_index_search import FrameIndexError, run_frame_index_search, service_context
 from .hashing import compute_phash
@@ -1523,6 +1523,8 @@ class HydrusVideoDeduplicator:
 
     def run_maintenance(self):
         """Run maintenance, if needed."""
+        from .db import vptree
+
         # TODO: Currently broken. If it's cancelled while running it will report all the branches as broken.
         return
         tree = vptree.VpTreeManager(self.db)
@@ -1583,6 +1585,8 @@ class HydrusVideoDeduplicator:
                     f"EFI search stopped ({result['status']}); see {result['report_directory']}"
                 )
             return result["unique_pairs"]
+
+        from .db import vptree
 
         tree = vptree.VpTreeManager(self.db)
         search_threshold = vptree.fix_vpdq_similarity(self.similarity_threshold)

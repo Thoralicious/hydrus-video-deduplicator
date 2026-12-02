@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from .__about__ import __version__
 from .db import DedupeDB
+from .db.legacy_migrations import upgrade_legacy_database
 from .db_lock import database_lock
 from .frame_index_search import inventory, packed_hashes
 from .frame_index_state import state_path_for
@@ -109,7 +110,7 @@ def _build_efi_database(backup, working, output):
     legacy.init_connection()
     try:
         with legacy.conn:
-            legacy.upgrade_db()
+            upgrade_legacy_database(legacy)
         _validate_hashes(legacy.conn)
     finally:
         legacy.close()
