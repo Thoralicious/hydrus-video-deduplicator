@@ -26,6 +26,20 @@ To launch the GUI, add `--gui` and install the GUI dependencies. See all command
 
 HVD saves hashing progress to its database and continues from that progress on later runs. You can interrupt processing with `Ctrl+C` and resume later. This is useful when the first hashing pass would take a long time.
 
+## Convert an existing database
+
+Run this command to examine `videohashes.sqlite` and convert a legacy database to the current EFI schema:
+
+```sh
+python -m hydrusvideodeduplicator --db-convert --dedup-database-dir "path/to/database-folder"
+```
+
+Conversion runs offline and exits when finished. HVD checks the stored application version and EFI schema markers. Unmarked databases, including older databases already used with EFI, follow the legacy conversion path.
+
+The original database and its SQLite companion files move into `db_backup/<timestamp-id>/` inside the database folder. Existing EFI search-state files move into the same backup. HVD upgrades a working copy and creates a validated EFI `videohashes.sqlite` containing the cached hashes and pending hash queue. Videos retain their existing hashes. The next search starts fresh EFI coverage.
+
+Running the command again verifies a current EFI database. Conversion failures restore the original files. An interrupted file move is recovered on the next `--db-convert` invocation.
+
 ## NVIDIA hardware decode
 
 Set `HVD_NVDEC=1` in the environment or in HVD's `.env` file to try NVDEC when hashing new videos. This requires an NVIDIA GPU and PyAV 18.1.1 or newer built with CUDA decode support. If you are using an older PyAV version, upgrade it in HVD's Python environment to enable NVDEC. HVD retries with software decode if NVDEC cannot decode a video. Only sampled frames are downloaded for the existing CPU resize and RGB conversion. NVDEC can reduce CPU use, with throughput varying by video and machine.

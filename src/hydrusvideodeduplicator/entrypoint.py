@@ -25,6 +25,7 @@ from hydrusvideodeduplicator.client import (
 )
 from hydrusvideodeduplicator.config import Config
 from hydrusvideodeduplicator.db import DedupeDB
+from hydrusvideodeduplicator.db_conversion import convert_database
 from hydrusvideodeduplicator.db_lock import DatabaseBusyError, database_lock
 from hydrusvideodeduplicator.dedup import HydrusVideoDeduplicator, configure_input_buffer_budget
 from hydrusvideodeduplicator.dedup_util import print_and_log
@@ -106,7 +107,7 @@ def prepare_test_database(directory: Path, mode: TestRunMode) -> Path:
 def main(
     api_key: Annotated[
         Optional[str],
-        typer.Option(help="Hydrus API Key", show_default=False, prompt=False if config.hydrus_api_key else True),
+        typer.Option(help="Hydrus API Key", show_default=False),
     ] = config.hydrus_api_key,
     api_url: Annotated[Optional[str], typer.Option(help="Hydrus API URL")] = config.hydrus_api_url,
     overwrite: Annotated[Optional[Optional[bool]], typer.Option(hidden=True)] = None,  # deprecated
@@ -143,6 +144,9 @@ def main(
     dedup_database_dir: Annotated[
         Optional[Path], typer.Option(help="The directory to store the database used for dedupe.")
     ] = config.dedupe_database_dir,
+    db_convert: Annotated[
+        bool, typer.Option("--db-convert", help="Back up and convert videohashes.sqlite to EFI format, then exit."),
+    ] = False,
     diagnostic_mode: Annotated[
         Optional[str],
         typer.Option("--diagnostic-mode", help="Diagnostic groups: time,cpu,mem,io (bare switch enables all four)."),
@@ -165,6 +169,19 @@ def main(
         Optional[bool], typer.Option(help="Launch the GUI. This ignores all other CLI arguments.")
     ] = config.hvd_gui,
 ):
+    if db_convert:
+        try:
+            result = convert_database(dedup_database_dir / "videohashes.sqlite")
+        except Exception as error:
+            print(f"Database conversion stopped: {error}")
+            raise typer.Exit(code=1) from None
+        if result.backup is None:
+            print(f"Database already uses the current EFI format. {result.files:,} cached files verified.")
+        else:
+            print(f"Converted database version {result.source_version} to EFI. {result.files:,} cached files preserved.")
+            print(f"Legacy database backup saved at {result.backup}")
+        return 0
+
     # Fix mypy errors from optional parameters
     assert threshold is not None and job_count is not None
 
@@ -240,6 +257,9 @@ def main(
     try:
         with ExitStack() as cleanup:
             cleanup.enter_context(database_lock(dedup_database_dir / "videohashes.sqlite"))
+            if (dedup_database_dir / DedupeDB.CONVERSION_RECEIPT_FILENAME).exists():
+                print("Database conversion is incomplete. Run --db-convert to recover it.")
+                raise typer.Exit(code=1)
             DedupeDB.set_db_dir(dedup_database_dir)
             log_directory = log_path if log_path is not None else dedup_database_dir / "logs"
             test_run_report_path = None
@@ -281,8 +301,7 @@ def main(
 
             # Check for necessary variables
             if not api_key:
-                print_and_log(logger, "Hydrus API key is not set. Please set with '--api-key'.")
-                exit_from_failure()
+                api_key = typer.prompt("Hydrus API key")
             # This should not happen because there's a default val in config.py
             if not api_url:
                 print_and_log(logger, "Hydrus API URL is not set. Please set with '--api-url'.")
@@ -377,7 +396,7 @@ def main(
                 db.begin_transaction()
                 with db.conn:
                     with diagnostics.operation("database_create_schema") if diagnostics else nullcontext():
-                        db.create_tables()
+                        db.create_tables(efi=not use_vptree)
                 db_stats = DedupeDB.get_db_stats(db)
 
             deduper = HydrusVideoDeduplicator(
@@ -434,7 +453,7 @@ def run_main(gui: bool, is_executable: bool):
     if loaded_dotenv:
         # Note: This doesn't mean any values were actually loaded from the .env file.
         print(f"Config file found: '{find_dotenv()}'")
-    if gui or bool(int(config.hvd_gui)):
+    if (gui or bool(int(config.hvd_gui))) and "--db-convert" not in sys.argv:
         try:
             from hydrusvideodeduplicator.gui.gui import gui_main
         except ImportError as exc:

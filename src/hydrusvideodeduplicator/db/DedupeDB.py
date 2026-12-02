@@ -17,6 +17,9 @@ dedupedblog.setLevel(logging.INFO)
 
 _db_dir: Path = Path()
 _DB_FILE_NAME: str = "videohashes.sqlite"
+EFI_APPLICATION_ID = 0x48564445
+EFI_SCHEMA_VERSION = 1
+CONVERSION_RECEIPT_FILENAME = ".db-convert.json"
 
 
 class DedupeDbException(Exception):
@@ -124,6 +127,8 @@ class DedupeDb:
         self.cur = cur
 
     def init_connection(self):
+        if (self.db_dir / CONVERSION_RECEIPT_FILENAME).exists():
+            raise DedupeDbException("Database conversion is incomplete. Run --db-convert to recover it.")
         db_path = self.db_dir / self.db_name
         self.conn = sqlite3.connect(db_path)
         cur = self.conn.cursor()
@@ -142,7 +147,7 @@ class DedupeDb:
     Tables
     """
 
-    def create_tables(self):
+    def create_tables(self, *, efi=False):
         # version table
         self.execute("CREATE TABLE IF NOT EXISTS version (version TEXT)")
         self.execute("INSERT INTO version (version) VALUES (:version)", {"version": __version__})
@@ -158,18 +163,15 @@ class DedupeDb:
             "CREATE TABLE IF NOT EXISTS shape_perceptual_hash_map ( phash_id INTEGER, hash_id INTEGER, PRIMARY KEY ( phash_id, hash_id ) )"  # noqa: E501
         )
 
-        # vptree tables
-        self.execute(
-            "CREATE TABLE IF NOT EXISTS shape_vptree ( phash_id INTEGER PRIMARY KEY, parent_id INTEGER, radius INTEGER, inner_id INTEGER, inner_population INTEGER, outer_id INTEGER, outer_population INTEGER )"  # noqa: E501
-        )
-        # fmt: off
-        self.execute(
-            "CREATE TABLE IF NOT EXISTS shape_maintenance_branch_regen ( phash_id INTEGER PRIMARY KEY )"
-        )  # noqa: E501
-        # fmt: on
-        self.execute(
-            "CREATE TABLE IF NOT EXISTS shape_search_cache ( hash_id INTEGER PRIMARY KEY, searched_distance INTEGER )"
-        )
+        if not efi:
+            # Legacy callers still use these tables while VP-tree support exists.
+            self.execute(
+                "CREATE TABLE IF NOT EXISTS shape_vptree ( phash_id INTEGER PRIMARY KEY, parent_id INTEGER, radius INTEGER, inner_id INTEGER, inner_population INTEGER, outer_id INTEGER, outer_population INTEGER )"  # noqa: E501
+            )
+            self.execute("CREATE TABLE IF NOT EXISTS shape_maintenance_branch_regen ( phash_id INTEGER PRIMARY KEY )")
+            self.execute(
+                "CREATE TABLE IF NOT EXISTS shape_search_cache ( hash_id INTEGER PRIMARY KEY, searched_distance INTEGER )"
+            )
 
         # vptree insert queue. this is the list of files and their phashes that need to be inserted into the vptree.
         # when entries are added to this queue they don't exist at all in the other tables. they don't have a hash_id
@@ -179,6 +181,9 @@ class DedupeDb:
         self.execute(
             "CREATE TABLE IF NOT EXISTS phashed_file_queue ( file_hash BLOB_BYTES NOT NULL UNIQUE, phash BLOB_BYTES NOT NULL, PRIMARY KEY ( file_hash, phash ) )"  # noqa: E501
         )
+        if efi:
+            self.execute(f"PRAGMA application_id={EFI_APPLICATION_ID}")
+            self.execute(f"PRAGMA user_version={EFI_SCHEMA_VERSION}")
 
     """
     Utility
