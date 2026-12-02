@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import atexit
-from contextlib import closing, nullcontext
+from contextlib import ExitStack, closing, nullcontext
 from enum import Enum
 import json
 import sqlite3
@@ -25,7 +25,7 @@ from hydrusvideodeduplicator.client import (
 )
 from hydrusvideodeduplicator.config import Config
 from hydrusvideodeduplicator.db import DedupeDB
-from hydrusvideodeduplicator.db_lock import DatabaseBusyError
+from hydrusvideodeduplicator.db_lock import DatabaseBusyError, database_lock
 from hydrusvideodeduplicator.dedup import HydrusVideoDeduplicator, configure_input_buffer_budget
 from hydrusvideodeduplicator.dedup_util import print_and_log
 from hydrusvideodeduplicator.frame_index_search import (
@@ -237,194 +237,196 @@ def main(
     if not verbose:
         logging.disable()
 
-    DedupeDB.set_db_dir(dedup_database_dir)
-    log_directory = log_path if log_path is not None else dedup_database_dir / "logs"
-    test_run_report_path = None
-    if test_run is not None:
-        if clear_search_cache or clear_search_tree:
-            raise typer.BadParameter("Search cache/tree clearing cannot be combined with --test-run.")
-        test_run_report_path = prepare_test_database(dedup_database_dir, test_run)
-    else:
-        DedupeDB.set_db_name("videohashes.sqlite")
-    diagnostics = (
-        SearchDiagnostics(
-            log_directory,
-            interval=diagnostics_interval,
-            groups=diagnostic_groups,
-            trace_limit=trace,
-        )
-        if diagnostic_groups is not None
-        else None
-    )
-    if diagnostics is not None:
-        print(
-            "Diagnostics enabled: " + ",".join(sorted(diagnostic_groups))
-            + (f"; trace event cap {trace}" if trace is not None else "; detailed trace disabled")
-        )
-        atexit.register(diagnostics.close)
-
-    # Print a warning if the deprecated overwrite option is set
-    if overwrite is not None:
-        pretty_overwrite = "--" + ("" if overwrite is True else "no-") + "overwrite"
-        print_and_log(
-            logger,
-            f"WARNING: '{pretty_overwrite}' option was deprecated and does nothing as of 0.7.0. Remove it from your args.",  # noqa: E501
-        )
-
-    # CLI overwrites env vars with no default value
-    if not api_key:
-        api_key = config.hydrus_api_key
-
-    # Check for necessary variables
-    if not api_key:
-        print_and_log(logger, "Hydrus API key is not set. Please set with '--api-key'.")
-        exit_from_failure()
-    # This should not happen because there's a default val in config.py
-    if not api_url:
-        print_and_log(logger, "Hydrus API URL is not set. Please set with '--api-url'.")
-        exit_from_failure()
-
-    minimum_threshold = 0.0 if use_vptree else 1.0
-    if threshold < minimum_threshold or threshold > 100.0:
-        print_and_log(logger, f"Invalid similarity threshold: {threshold}. Must be between {minimum_threshold:g} and 100.", logging.ERROR)
-        exit_from_failure()
-
-    # Client connection
-    print_and_log(logger, f"Connecting to Hydrus at {api_url}")
     try:
-        with diagnostics.operation("hydrus_connect_and_permissions") if diagnostics else nullcontext():
-            hvdclient = create_client(file_service_key, api_url, api_key, verify_cert)
-            api_version = hvdclient.get_api_version()
-            hydrus_api_version = hvdclient.get_hydrus_api_version()
-            print_and_log(logger, f"Dedupe API version: 'v{api_version}'")
-            print_and_log(logger, f"Hydrus API version: 'v{hydrus_api_version}'")
-            hvdclient.verify_permissions()
-    except (FailedHVDClientConnection, ClientAPIException) as exc:
-        print_and_log(logger, f"{exc.pretty_msg} \nException: {exc}", logging.FATAL)
-        exit_from_failure()
-
-    if debug:
-        HVDClient._log.setLevel(logging.DEBUG)
-
-    # Deduplication
-
-    if DedupeDB.does_db_exist():
-        print_and_log(logger, f"Found existing database at: '{DedupeDB.get_db_file_path()}'")
-        db = DedupeDB.DedupeDb(DedupeDB.get_db_dir(), DedupeDB.get_db_name())
-        with diagnostics.operation("database_open") if diagnostics else nullcontext():
-            db.init_connection()
-        # Upgrade the database before doing anything.
-        db.begin_transaction()
-        db_upgraded = False
-        with db.conn:
-            with diagnostics.operation("database_upgrade") if diagnostics else nullcontext():
-                db_upgraded = db.upgrade_db()
-        # Vacuum DB after a successful database upgrade. This can reduce space by 1/2 in cases of large
-        # db migrations.
-        if db_upgraded:
-            print_and_log(
-                logger,
-                "Database upgraded, vacuuming to save space.",
-            )
-            db_stats = DedupeDB.get_db_stats(db)
-            print_and_log(
-                logger,
-                f"Database filesize before vacuum: {db_stats.file_size} bytes.",
-            )
-            with diagnostics.operation("database_vacuum") if diagnostics else nullcontext():
-                db.vacuum()
-            db_stats = DedupeDB.get_db_stats(db)
-            print_and_log(
-                logger,
-                f"Database filesize after vacuum: {db_stats.file_size} bytes.",
-            )
-        db_stats = DedupeDB.get_db_stats(db)
-
-        print_and_log(
-            logger,
-            f"Database has {db_stats.num_videos} videos already perceptually hashed.",
-        )
-        print_and_log(
-            logger,
-            f"Database filesize: {db_stats.file_size} bytes.",
-        )
-
-        if clear_search_tree or clear_search_cache:
-            db.begin_transaction()
-            with db.conn:
-                if use_vptree:
-                    if clear_search_tree:
-                        db.clear_search_tree()
-                    if clear_search_cache:
-                        db.clear_search_cache()
-                else:
-                    reset_frame_search_state(state_path_for(DedupeDB.get_db_file_path()))
-            print("[green] Cleared the selected search progress.")
-
-    else:
-        print_and_log(logger, f"Database not found. Creating one at '{DedupeDB.get_db_file_path()}'", logging.INFO)
-        if not DedupeDB.get_db_dir().exists():
-            DedupeDB.create_db_dir()
-        db = DedupeDB.DedupeDb(DedupeDB.get_db_dir(), DedupeDB.get_db_name())
-        with diagnostics.operation("database_open") if diagnostics else nullcontext():
-            db.init_connection()
-        db.begin_transaction()
-        with db.conn:
-            with diagnostics.operation("database_create_schema") if diagnostics else nullcontext():
-                db.create_tables()
-        db_stats = DedupeDB.get_db_stats(db)
-
-    deduper = HydrusVideoDeduplicator(
-        db,
-        client=hvdclient,
-        similarity_threshold=threshold,
-        job_count=job_count,
-        failed_page_name=failed_page_name,
-        custom_query=query,
-    )
-    deduper.diagnostics = diagnostics
-    deduper.submit_results = submission_enabled
-    deduper.collect_test_run_pairs = test_run is not None
-    deduper.frame_index = not use_vptree
-    deduper.frame_index_workers = frame_index_workers
-    deduper.frame_index_persist_progress = test_run is not None
-    deduper.frame_index_progress_batch_size = efi_progress_batch_size
-    deduper.frame_index_batch_interval_seconds = batch_interval_seconds
-    deduper.log_directory = log_directory
-
-    if debug:
-        deduper.hydlog.setLevel(logging.DEBUG)
-        deduper._DEBUG = True
-
-    try:
-        with diagnostics.operation("deduplication") if diagnostics else nullcontext():
-            try:
-                num_similar_pairs = deduper.deduplicate(
-                    skip_hashing=skip is SkipStage.HASH,
-                    skip_search=skip is SkipStage.SEARCH,
+        with ExitStack() as cleanup:
+            cleanup.enter_context(database_lock(dedup_database_dir / "videohashes.sqlite"))
+            DedupeDB.set_db_dir(dedup_database_dir)
+            log_directory = log_path if log_path is not None else dedup_database_dir / "logs"
+            test_run_report_path = None
+            if test_run is not None:
+                if clear_search_cache or clear_search_tree:
+                    raise typer.BadParameter("Search cache/tree clearing cannot be combined with --test-run.")
+                test_run_report_path = prepare_test_database(dedup_database_dir, test_run)
+            else:
+                DedupeDB.set_db_name("videohashes.sqlite")
+            diagnostics = (
+                SearchDiagnostics(
+                    log_directory,
+                    interval=diagnostics_interval,
+                    groups=diagnostic_groups,
+                    trace_limit=trace,
                 )
-            except FrameIndexError as error:
-                print(f"EFI search stopped: {error}")
-                raise typer.Exit(code=1) from None
-            except DatabaseBusyError as error:
-                print(f"Database operation stopped: {error}")
-                raise typer.Exit(code=1) from None
-    finally:
-        try:
-            if test_run_report_path is not None:
-                log_directory.mkdir(parents=True, exist_ok=True)
-                report_path = log_directory / "pairs.json"
-                rows = []
-                for (file_a, file_b), (score_a_to_b, score_b_to_a) in sorted(deduper.test_run_pairs.items()):
-                    rows.append({"file_a": file_a, "file_b": file_b,
-                                 "score_a_to_b": score_a_to_b, "score_b_to_a": score_b_to_a})
-                report_path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
-        finally:
+                if diagnostic_groups is not None
+                else None
+            )
             if diagnostics is not None:
-                diagnostics.close()
-            db.close()
+                print(
+                    "Diagnostics enabled: " + ",".join(sorted(diagnostic_groups))
+                    + (f"; trace event cap {trace}" if trace is not None else "; detailed trace disabled")
+                )
+                atexit.register(diagnostics.close)
+                cleanup.callback(diagnostics.close)
 
-    return num_similar_pairs
+            # Print a warning if the deprecated overwrite option is set
+            if overwrite is not None:
+                pretty_overwrite = "--" + ("" if overwrite is True else "no-") + "overwrite"
+                print_and_log(
+                    logger,
+                    f"WARNING: '{pretty_overwrite}' option was deprecated and does nothing as of 0.7.0. Remove it from your args.",  # noqa: E501
+                )
+
+            # CLI overwrites env vars with no default value
+            if not api_key:
+                api_key = config.hydrus_api_key
+
+            # Check for necessary variables
+            if not api_key:
+                print_and_log(logger, "Hydrus API key is not set. Please set with '--api-key'.")
+                exit_from_failure()
+            # This should not happen because there's a default val in config.py
+            if not api_url:
+                print_and_log(logger, "Hydrus API URL is not set. Please set with '--api-url'.")
+                exit_from_failure()
+
+            minimum_threshold = 0.0 if use_vptree else 1.0
+            if threshold < minimum_threshold or threshold > 100.0:
+                print_and_log(logger, f"Invalid similarity threshold: {threshold}. Must be between {minimum_threshold:g} and 100.", logging.ERROR)
+                exit_from_failure()
+
+            # Client connection
+            print_and_log(logger, f"Connecting to Hydrus at {api_url}")
+            try:
+                with diagnostics.operation("hydrus_connect_and_permissions") if diagnostics else nullcontext():
+                    hvdclient = create_client(file_service_key, api_url, api_key, verify_cert)
+                    api_version = hvdclient.get_api_version()
+                    hydrus_api_version = hvdclient.get_hydrus_api_version()
+                    print_and_log(logger, f"Dedupe API version: 'v{api_version}'")
+                    print_and_log(logger, f"Hydrus API version: 'v{hydrus_api_version}'")
+                    hvdclient.verify_permissions()
+            except (FailedHVDClientConnection, ClientAPIException) as exc:
+                print_and_log(logger, f"{exc.pretty_msg} \nException: {exc}", logging.FATAL)
+                exit_from_failure()
+
+            if debug:
+                HVDClient._log.setLevel(logging.DEBUG)
+
+            # Deduplication
+
+            if DedupeDB.does_db_exist():
+                print_and_log(logger, f"Found existing database at: '{DedupeDB.get_db_file_path()}'")
+                db = DedupeDB.DedupeDb(DedupeDB.get_db_dir(), DedupeDB.get_db_name())
+                with diagnostics.operation("database_open") if diagnostics else nullcontext():
+                    db.init_connection()
+                    cleanup.callback(db.close)
+                # Upgrade the database before doing anything.
+                db.begin_transaction()
+                db_upgraded = False
+                with db.conn:
+                    with diagnostics.operation("database_upgrade") if diagnostics else nullcontext():
+                        db_upgraded = db.upgrade_db()
+                # Vacuum DB after a successful database upgrade. This can reduce space by 1/2 in cases of large
+                # db migrations.
+                if db_upgraded:
+                    print_and_log(
+                        logger,
+                        "Database upgraded, vacuuming to save space.",
+                    )
+                    db_stats = DedupeDB.get_db_stats(db)
+                    print_and_log(
+                        logger,
+                        f"Database filesize before vacuum: {db_stats.file_size} bytes.",
+                    )
+                    with diagnostics.operation("database_vacuum") if diagnostics else nullcontext():
+                        db.vacuum()
+                    db_stats = DedupeDB.get_db_stats(db)
+                    print_and_log(
+                        logger,
+                        f"Database filesize after vacuum: {db_stats.file_size} bytes.",
+                    )
+                db_stats = DedupeDB.get_db_stats(db)
+
+                print_and_log(
+                    logger,
+                    f"Database has {db_stats.num_videos} videos already perceptually hashed.",
+                )
+                print_and_log(
+                    logger,
+                    f"Database filesize: {db_stats.file_size} bytes.",
+                )
+
+                if clear_search_tree or clear_search_cache:
+                    db.begin_transaction()
+                    with db.conn:
+                        if use_vptree:
+                            if clear_search_tree:
+                                db.clear_search_tree()
+                            if clear_search_cache:
+                                db.clear_search_cache()
+                        else:
+                            reset_frame_search_state(state_path_for(DedupeDB.get_db_file_path()))
+                    print("[green] Cleared the selected search progress.")
+
+            else:
+                print_and_log(logger, f"Database not found. Creating one at '{DedupeDB.get_db_file_path()}'", logging.INFO)
+                if not DedupeDB.get_db_dir().exists():
+                    DedupeDB.create_db_dir()
+                db = DedupeDB.DedupeDb(DedupeDB.get_db_dir(), DedupeDB.get_db_name())
+                with diagnostics.operation("database_open") if diagnostics else nullcontext():
+                    db.init_connection()
+                    cleanup.callback(db.close)
+                db.begin_transaction()
+                with db.conn:
+                    with diagnostics.operation("database_create_schema") if diagnostics else nullcontext():
+                        db.create_tables()
+                db_stats = DedupeDB.get_db_stats(db)
+
+            deduper = HydrusVideoDeduplicator(
+                db,
+                client=hvdclient,
+                similarity_threshold=threshold,
+                job_count=job_count,
+                failed_page_name=failed_page_name,
+                custom_query=query,
+            )
+            deduper.diagnostics = diagnostics
+            deduper.submit_results = submission_enabled
+            deduper.collect_test_run_pairs = test_run is not None
+            deduper.frame_index = not use_vptree
+            deduper.frame_index_workers = frame_index_workers
+            deduper.frame_index_persist_progress = test_run is not None
+            deduper.frame_index_progress_batch_size = efi_progress_batch_size
+            deduper.frame_index_batch_interval_seconds = batch_interval_seconds
+            deduper.log_directory = log_directory
+
+            if debug:
+                deduper.hydlog.setLevel(logging.DEBUG)
+                deduper._DEBUG = True
+
+            try:
+                with diagnostics.operation("deduplication") if diagnostics else nullcontext():
+                    try:
+                        num_similar_pairs = deduper.deduplicate(
+                            skip_hashing=skip is SkipStage.HASH,
+                            skip_search=skip is SkipStage.SEARCH,
+                            acquire_lock=False,
+                        )
+                    except FrameIndexError as error:
+                        print(f"EFI search stopped: {error}")
+                        raise typer.Exit(code=1) from None
+            finally:
+                if test_run_report_path is not None:
+                    log_directory.mkdir(parents=True, exist_ok=True)
+                    report_path = log_directory / "pairs.json"
+                    rows = []
+                    for (file_a, file_b), (score_a_to_b, score_b_to_a) in sorted(deduper.test_run_pairs.items()):
+                        rows.append({"file_a": file_a, "file_b": file_b,
+                                     "score_a_to_b": score_a_to_b, "score_b_to_a": score_b_to_a})
+                    report_path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+            return num_similar_pairs
+    except DatabaseBusyError as error:
+        print(f"Database operation stopped: {error}")
+        raise typer.Exit(code=1) from None
 
 
 def run_main(gui: bool, is_executable: bool):

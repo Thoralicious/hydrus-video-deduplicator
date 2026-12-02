@@ -318,14 +318,17 @@ class FileHasher:
         try:
             phash = self._phash_file(source_file, source, file_hash, decode_backend=backend)
         except (FailedPerceptualHashException, OSError) as exc:
-            if backend != "nvdec":
-                return FailedPerceptuallyHashedFile(file_hash, exc)
-            if self.diagnostics:
-                self.diagnostics.emit("decode_balance_nvdec_retry", file_hash=file_hash, reason=str(exc))
-            try:
-                phash = self._phash_file(source_file, source, file_hash, decode_backend="software")
-            except (FailedPerceptualHashException, OSError) as retry_exc:
-                return FailedPerceptuallyHashedFile(file_hash, retry_exc)
+            if backend == "nvdec":
+                if self.diagnostics:
+                    self.diagnostics.emit("decode_balance_nvdec_retry", file_hash=file_hash, reason=str(exc))
+                return self._hash_resolved_input(file_hash, source_file, source, "software")
+            if isinstance(source_file, Path):
+                if isinstance(exc, OSError):
+                    self._record_local_path_failure()
+                if self.diagnostics:
+                    self.diagnostics.emit("video_local_path_fallback", file_hash=file_hash)
+                return self._fetch_and_phash_http(file_hash, decode_backend=backend)
+            return FailedPerceptuallyHashedFile(file_hash, exc)
         if self.diagnostics:
             self.diagnostics.emit("video_buffer_used", file_hash=file_hash,
                                   delivery=source, decode_route=backend)
@@ -426,7 +429,7 @@ class FileHasher:
 
         return self._fetch_and_phash_http(file_hash)
 
-    def _fetch_and_phash_http(self, file_hash: str):
+    def _fetch_and_phash_http(self, file_hash: str, *, decode_backend=None):
         try:
             file = self._fetch_file(file_hash)
         except HydrusApiException as exc:
@@ -437,6 +440,9 @@ class FileHasher:
             if exc.transport_failure and not self.circuit_breakers.http_open:
                 time.sleep(3)
             return FailedPerceptuallyHashedFile(file_hash, exc)
+
+        if decode_backend is not None:
+            return self._hash_resolved_input(file_hash, file, "hydrus_http", decode_backend)
 
         try:
             phash = self._phash_file(file, source="hydrus_http", file_hash=file_hash)
@@ -732,9 +738,11 @@ class HydrusVideoDeduplicator:
         self,
         skip_hashing: bool,
         skip_search: bool = False,
+        *,
+        acquire_lock: bool = True,
     ) -> int:
         try:
-            with database_lock(self.db.db_dir / self.db.db_name):
+            with database_lock(self.db.db_dir / self.db.db_name) if acquire_lock else nullcontext():
                 return self._deduplicate(skip_hashing, skip_search)
         except DatabaseBusyError:
             print("[red]Another HVD operation is already using this database directory.")
@@ -903,6 +911,7 @@ class HydrusVideoDeduplicator:
         memory_condition = Condition()
         reserved_bytes = 0
         reserved_files = 0
+        direct_dispatch_pending = 0
         worker_futures = []
         circuit_breakers = HashingCircuitBreakers()
         if self.diagnostics:
@@ -988,7 +997,9 @@ class HydrusVideoDeduplicator:
                     )
                 return size
 
-            def resolve_balanced_input(file_hasher, file_hash, *, interrupt_on_cpu_only=False):
+            def resolve_balanced_input(
+                file_hasher, file_hash, *, interrupt_on_cpu_only=False, on_dispatched=None
+            ):
                 """Only charge the byte budget for HTTP inputs retained as bytes."""
                 if stop_workers.is_set():
                     return None, None, None
@@ -996,6 +1007,8 @@ class HydrusVideoDeduplicator:
                 if stop_workers.is_set():
                     return None, None, None
                 if local_path is not None:
+                    if on_dispatched is not None:
+                        on_dispatched()
                     if self.diagnostics:
                         self.diagnostics.emit(
                             "decode_balance_input_reservation",
@@ -1012,6 +1025,8 @@ class HydrusVideoDeduplicator:
                 held_bytes = reserve_input(file_hash, interrupt_on_cpu_only=interrupt_on_cpu_only)
                 if held_bytes is None:
                     return None, None, None
+                if on_dispatched is not None:
+                    on_dispatched()
                 source_file, source = file_hasher._resolve_hash_input(
                     file_hash, check_local_path=False
                 )
@@ -1024,6 +1039,22 @@ class HydrusVideoDeduplicator:
                 with memory_condition:
                     reserved_bytes = max(0, reserved_bytes - size)
                     reserved_files = max(0, reserved_files - 1)
+                    memory_condition.notify_all()
+
+            def enqueue_direct_task(index, file_hash, source_file=None, source=None, held_bytes=None):
+                """Dispatch a direct input before allowing later files to prefetch."""
+                nonlocal direct_dispatch_pending
+                with memory_condition:
+                    direct_dispatch_pending += 1
+                task_queue.put((index, file_hash, source_file, source, False, held_bytes, True))
+                with memory_condition:
+                    while direct_dispatch_pending and not stop_workers.is_set():
+                        memory_condition.wait(timeout=0.1)
+
+            def mark_direct_dispatch_resolved():
+                nonlocal direct_dispatch_pending
+                with memory_condition:
+                    direct_dispatch_pending = max(0, direct_dispatch_pending - 1)
                     memory_condition.notify_all()
 
             def record_prefetch(index, file_hash, size, held_bytes, prefetched, decision):
@@ -1044,20 +1075,20 @@ class HydrusVideoDeduplicator:
                         size = file_sizes.get(file_hash)
                         if not prefetch_enabled:
                             record_prefetch(index, file_hash, size, 0, False, "prefetch_unavailable_direct")
-                            task_queue.put((index, file_hash, None, None, False, None))
+                            enqueue_direct_task(index, file_hash)
                             continue
                         if not isinstance(size, int) or size <= 0:
                             record_prefetch(index, file_hash, size, 0, False, "unknown_size_direct")
-                            task_queue.put((index, file_hash, None, None, False, None))
+                            enqueue_direct_task(index, file_hash)
                             continue
                         if size > memory_budget:
                             record_prefetch(index, file_hash, size, 0, False, "over_byte_budget_direct")
-                            task_queue.put((index, file_hash, None, None, False, None))
+                            enqueue_direct_task(index, file_hash)
                             continue
                         local_path = prefetch_hasher._local_file_path(file_hash)
                         if local_path is not None:
                             record_prefetch(index, file_hash, size, 0, False, "local_path_direct")
-                            task_queue.put((index, file_hash, local_path, "local_path", False, 0))
+                            enqueue_direct_task(index, file_hash, local_path, "local_path", 0)
                             continue
                         held_bytes = reserve_input(file_hash, prefetch=True)
                         if held_bytes is None:
@@ -1071,16 +1102,16 @@ class HydrusVideoDeduplicator:
                         if isinstance(prepared, FailedPerceptuallyHashedFile):
                             release_input(held_bytes)
                             record_prefetch(index, file_hash, size, 0, False, "prefetch_failed")
-                            task_queue.put((index, file_hash, prepared, "hydrus_http", False, 0))
+                            task_queue.put((index, file_hash, prepared, "hydrus_http", False, 0, False))
                         elif prepared is None:
                             release_input(held_bytes)
                             record_prefetch(index, file_hash, size, 0, False, "prefetch_failed_direct")
-                            task_queue.put((index, file_hash, None, None, False, None))
+                            enqueue_direct_task(index, file_hash)
                         else:
                             content, local = prepared
                             record_prefetch(index, file_hash, size, held_bytes, True, "prefetched")
                             task_queue.put((index, file_hash, content,
-                                            "local_path" if local else "hydrus_http", False, held_bytes))
+                                            "local_path" if local else "hydrus_http", False, held_bytes, False))
                 finally:
                     prefetch_done.set()
 
@@ -1098,11 +1129,24 @@ class HydrusVideoDeduplicator:
                             continue
                         if task is None:
                             continue
-                        index, file_hash, source_file, source, _forced_cpu, held_bytes = task
-                        if source_file is None:
-                            source_file, source, held_bytes = resolve_balanced_input(
-                                nvdec_hasher, file_hash
-                            )
+                        index, file_hash, source_file, source, _forced_cpu, held_bytes, dispatch_pending = task
+                        dispatch_marked = False
+
+                        def mark_dispatched():
+                            nonlocal dispatch_marked
+                            if dispatch_pending and not dispatch_marked:
+                                mark_direct_dispatch_resolved()
+                                dispatch_marked = True
+
+                        try:
+                            if source_file is None:
+                                source_file, source, held_bytes = resolve_balanced_input(
+                                    nvdec_hasher, file_hash, on_dispatched=mark_dispatched
+                                )
+                            else:
+                                mark_dispatched()
+                        finally:
+                            mark_dispatched()
                         if held_bytes is None:
                             break
                         handed_to_cpu = False
@@ -1116,7 +1160,7 @@ class HydrusVideoDeduplicator:
                                         self.diagnostics.emit("decode_balance_route", file_hash=file_hash,
                                                               route="software", reason=reason,
                                                               stream=stream_profile)
-                                    cpu_only_queue.put((index, file_hash, source_file, source, True, held_bytes))
+                                    cpu_only_queue.put((index, file_hash, source_file, source, True, held_bytes, False))
                                     handed_to_cpu = True
                                     continue
                                 else:
@@ -1163,18 +1207,38 @@ class HydrusVideoDeduplicator:
                             continue
                     if task is None:
                         continue
-                    index, file_hash, source_file, source, forced_cpu, held_bytes = task
-                    if source_file is None:
-                        source_file, source, held_bytes = resolve_balanced_input(
-                            cpu_hasher, file_hash,
-                            interrupt_on_cpu_only=not forced_cpu,
+                    index, file_hash, source_file, source, forced_cpu, held_bytes, dispatch_pending = task
+                    dispatch_marked = False
+
+                    def mark_dispatched():
+                        nonlocal dispatch_marked
+                        if dispatch_pending and not dispatch_marked:
+                            mark_direct_dispatch_resolved()
+                            dispatch_marked = True
+
+                    should_requeue = False
+                    try:
+                        if source_file is None:
+                            source_file, source, held_bytes = resolve_balanced_input(
+                                cpu_hasher, file_hash,
+                                interrupt_on_cpu_only=not forced_cpu,
+                                on_dispatched=mark_dispatched,
+                            )
+                        elif held_bytes is None:
+                            held_bytes = 0
+                            mark_dispatched()
+                        else:
+                            mark_dispatched()
+                        should_requeue = (
+                            held_bytes is None and not stop_workers.is_set() and not forced_cpu
                         )
-                    elif held_bytes is None:
-                        held_bytes = 0
+                    finally:
+                        if not should_requeue:
+                            mark_dispatched()
                     if held_bytes is None:
                         if stop_workers.is_set():
                             break
-                        if not forced_cpu and not cpu_only_queue.empty():
+                        if should_requeue:
                             task_queue.put(task)
                             continue
                         break
@@ -1288,7 +1352,7 @@ class HydrusVideoDeduplicator:
                         future.result()
                 except KeyboardInterrupt:
                     stop_workers.set()
-                    raise
+                    raise CancelledPerceptualHashException(stats) from None
 
         gc.collect()
         return stats
@@ -1304,7 +1368,11 @@ class HydrusVideoDeduplicator:
                 f"[yellow]Decode balance enabled: one NVDEC worker and "
                 f"{_software_decode_worker_count()} software decode worker(s) share the file queue."
             )
-            return self._add_perceptual_hashes_balanced(video_hashes)
+            try:
+                return self._add_perceptual_hashes_balanced(video_hashes)
+            except KeyboardInterrupt:
+                # Interruptions during setup occur before any results are queued.
+                raise CancelledPerceptualHashException(PerceptualHashingStats()) from None
         stats = PerceptualHashingStats()
         try:
             with tqdm(

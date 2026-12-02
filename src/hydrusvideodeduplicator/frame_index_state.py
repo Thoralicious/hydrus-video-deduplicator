@@ -125,6 +125,12 @@ class FrameSearchState:
         return dict(self.connection.execute('''SELECT file_hash,coverage_generation FROM completed
             WHERE context=? AND min_score<=?''', (context, cutoff)))
 
+    def completion_coverage(self, context, cutoff):
+        """Return each completed file's generation and the threshold it covers."""
+        return {file_hash: (generation, min_score) for file_hash, generation, min_score in
+                self.connection.execute('''SELECT file_hash,coverage_generation,min_score FROM completed
+                    WHERE context=? AND min_score<=?''', (context, cutoff))}
+
     def changes_after(self, generation, current):
         """Return current files whose latest hash data was added after a query's coverage generation."""
         rows = self.connection.execute('''SELECT c.file_hash,MAX(c.generation),c.digest

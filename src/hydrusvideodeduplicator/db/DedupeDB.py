@@ -455,7 +455,8 @@ Database version {version} is newer than the installed hydrusvideodeduplicator v
 
             # Create version table
             self.execute("CREATE TABLE IF NOT EXISTS version (version TEXT)")
-            self.execute("INSERT INTO version (version) VALUES (:version)", {"version": "0.6.0"})
+            self.execute("INSERT INTO version (version) SELECT :version WHERE NOT EXISTS (SELECT 1 FROM version)",
+                         {"version": "0.6.0"})
 
             # Create the vptree tables
             self.execute(
@@ -550,19 +551,35 @@ Database version {version} is newer than the installed hydrusvideodeduplicator v
 
                 return bytes.fromhex(new_vpdq_hash_str)
 
-            # Update phashes in phashed_file_queue
+            # Metadata removal can make formerly distinct collections identical.
+            # Redirect their file mappings before removing a duplicate collection.
+            collections_merged = False
             for phash_id, phash in self.execute("SELECT phash_id, phash FROM shape_perceptual_hashes").fetchall():
-                self.execute(
-                    "REPLACE INTO shape_perceptual_hashes ( phash_id, phash ) VALUES ( :phash_id, :phash )",
-                    {"phash_id": phash_id, "phash": convert_old_vpdq_to_new(phash)},
-                )
+                packed = convert_old_vpdq_to_new(phash)
+                existing_id = self.get_phash_id(packed)
+                if existing_id is None:
+                    self.execute("UPDATE shape_perceptual_hashes SET phash=? WHERE phash_id=?", (packed, phash_id))
+                else:
+                    self.execute("UPDATE OR IGNORE shape_perceptual_hash_map SET phash_id=? WHERE phash_id=?",
+                                 (existing_id, phash_id))
+                    self.execute("DELETE FROM shape_perceptual_hash_map WHERE phash_id=?", (phash_id,))
+                    self.execute("DELETE FROM shape_perceptual_hashes WHERE phash_id=?", (phash_id,))
+                    collections_merged = True
 
-            # Update phashes in shape_perceptual_hashes
+            # Convert pending inputs before rebuilding any legacy tree entries.
             for file_hash, phash in self.execute("SELECT file_hash, phash FROM phashed_file_queue").fetchall():
                 self.execute(
                     "REPLACE INTO phashed_file_queue ( file_hash, phash ) VALUES ( :file_hash, :phash )",
                     {"file_hash": file_hash, "phash": convert_old_vpdq_to_new(phash)},
                 )
+
+            if collections_merged:
+                # Tree links still refer to the old collection IDs. Keep queued
+                # replacements authoritative while scheduling a tree rebuild.
+                queued = self.execute("SELECT file_hash, phash FROM phashed_file_queue").fetchall()
+                self.clear_search_tree()
+                for file_hash, packed in queued:
+                    self.add_to_phashed_files_queue(file_hash, packed)
 
             self.execute("UPDATE version SET version = :version", {"version": "0.10.0"})
             # Note: We need to keep re-running get_version so that we can progressively upgrade.

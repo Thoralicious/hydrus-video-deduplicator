@@ -308,6 +308,7 @@ def _run_frame_index(database: Path, *, threshold=50.0, query_hashes=None,
             full_query_files = set(files) if selected is None else selected
             incremental_query_files = set()
             completed_generations = {}
+            completed_min_scores = {}
             changed_candidate_generations = {}
             full_query_groups = query_groups
             incremental_query_groups = []
@@ -347,7 +348,13 @@ def _run_frame_index(database: Path, *, threshold=50.0, query_hashes=None,
                         report['submitted_pairs'] += 1
                 else:
                     report['pending_pairs'] = len(pending_to_replay)
-                completed_generations = state.completion_generations(context, cutoff)
+                completed_coverage = state.completion_coverage(context, cutoff)
+                completed_generations = {
+                    file_hash: coverage[0] for file_hash, coverage in completed_coverage.items()
+                }
+                completed_min_scores = {
+                    file_hash: coverage[1] for file_hash, coverage in completed_coverage.items()
+                }
                 completed = set(completed_generations)
                 full_query_files = full_query_files-completed
                 incremental_query_files = {
@@ -456,15 +463,23 @@ def _run_frame_index(database: Path, *, threshold=50.0, query_hashes=None,
                         query = packed_hashes(connection, group, queue_keys)
                         query_files = [value for value in aliases[group]
                                        if value in query_files_set and (selected is None or value in selected)]
+                        search_cutoff = cutoff
+                        if mode == 'incremental':
+                            prior_cutoffs = [completed_min_scores[file_hash] for file_hash in query_files
+                                             if file_hash in completed_min_scores]
+                            if prior_cutoffs:
+                                search_cutoff = min(cutoff, *prior_cutoffs)
                         query_generations = {value: completed_generations.get(value, 0) for value in query_files}
                         query_fields = {'ordinal':query_ordinal,'query_sha256':query_files,
-                                        'query_frame_hashes':len(query)//32,'search_mode':mode_label}
+                                        'query_frame_hashes':len(query)//32,'search_mode':mode_label,
+                                        'search_threshold':search_cutoff}
                         report['active_query'] = query_fields
                         query_events.write(json.dumps({'event':'query_start','timestamp_utc':datetime.now(timezone.utc).isoformat(),**query_fields})+'\n')
                         query_events.flush()
                         lookup_started = time.perf_counter()
                         with diagnostics.operation('frame_index_query',**query_fields) if diagnostics is not None else nullcontext():
-                            result = search_interruptibly(search_index, query, cutoff, executor, diagnostics=diagnostics,
+                            result = search_interruptibly(search_index, query, search_cutoff, executor,
+                                                          diagnostics=diagnostics,
                                                           workers=workers, should_skip=should_skip,
                                                           hash_progress=hash_progress, hash_bar=hash_bar)
                         index_seconds = time.perf_counter()-lookup_started
@@ -472,7 +487,7 @@ def _run_frame_index(database: Path, *, threshold=50.0, query_hashes=None,
                         query_record = {'workers':workers,'hamming_checks':checks,'posting_visits':visits,
                                         **query_fields,'index_seconds':index_seconds,'returned_collections':len(result)}
                         for native_id, score in result:
-                            if native_id < 0 or native_id >= len(index_groups) or not cutoff <= score <= 100:
+                            if native_id < 0 or native_id >= len(index_groups) or not search_cutoff <= score <= 100:
                                 raise FrameIndexError('Native index returned an invalid collection or score.')
                             candidate_group = index_groups[native_id]
                             for file_a in query_files:
@@ -483,6 +498,10 @@ def _run_frame_index(database: Path, *, threshold=50.0, query_hashes=None,
                                         candidate_generation = changed_candidate_generations.get(file_b)
                                         if candidate_generation is None or candidate_generation <= query_generations[file_a]:
                                             continue
+                                    if score < cutoff:
+                                        if state is not None:
+                                            state.record_pending(context, file_a, file_b, digests, score)
+                                        continue
                                     if should_skip is not None and should_skip(): raise KeyboardInterrupt
                                     new_direction, new_pair = record_pair_result(pair_store, matches, file_a, file_b, score)
                                     if new_direction and record_pair is not None:
