@@ -19,6 +19,7 @@ from hydrusvideodeduplicator.db import DedupeDB, vptree
 from hydrusvideodeduplicator.dedup import HydrusVideoDeduplicator
 from hydrusvideodeduplicator.frame_index_search import run_frame_index_search
 from hydrusvideodeduplicator.frame_index_state import FrameSearchState, state_path_for
+from hydrusvideodeduplicator.search_diagnostics import SearchDiagnostics
 
 
 @pytest.fixture
@@ -91,6 +92,107 @@ def test_pending_replay_reports_only_qualifying_directions(database):
     report_pairs.assert_called_once_with("a" * 64, "b" * 64, 100)
     matches = (Path(report["report_directory"]) / "matches.jsonl").read_text().splitlines()
     assert [json.loads(row)["directional_score"] for row in matches] == [100]
+
+
+def test_incremental_inventory_addition_preserves_old_pair_direction(database, tmp_path):
+    old_file, new_file = "a" * 64, "b" * 64
+    add_hashed(database, old_file, bytes(32))
+    database.commit()
+    submit = Mock()
+    diagnostics = SearchDiagnostics(tmp_path / "diagnostics", groups={"time"}, trace_limit=1000)
+    try:
+        initial = exact_search(
+            database, submit, 90, submission_enabled=False, persist_progress=True, diagnostics=diagnostics
+        )
+        assert initial["complete"] and initial["unique_pairs"] == 0
+
+        # The old one-frame query scores 100 against the new two-frame candidate.
+        # The reverse score is only 50, so a new-file-only query misses the pair at 90.
+        add_hashed(database, new_file, bytes(32) + bytes([255]) * 32)
+        database.commit()
+        incremental_pairs = []
+        incremental = exact_search(
+            database,
+            submit,
+            90,
+            submission_enabled=False,
+            persist_progress=True,
+            diagnostics=diagnostics,
+            record_pair=lambda left, right, score: incremental_pairs.append((left, right, score)),
+        )
+    finally:
+        diagnostics.close()
+    assert incremental["complete"]
+    assert incremental["inventory_expanded"] is True
+    assert incremental["coverage_invalidated"] is False
+    assert incremental["coverage_reset_query_files"] == 0
+    assert incremental["coverage_preserved_query_files"] == 1
+    assert incremental["previously_completed_query_files"] == 1
+    assert incremental["pending_query_files"] == 1
+    assert incremental["incremental_query_files"] == 1
+    assert incremental["incremental_candidate_files"] == 1
+    assert incremental["completed_query_collections"] == 2
+    assert incremental["inventory_changes_pruned"] == 1
+    assert incremental_pairs == [(old_file, new_file, 100)]
+
+    # A clean full search must produce the same pair and directional score.
+    fresh_dir = tmp_path / "fresh"
+    fresh_dir.mkdir()
+    fresh = DedupeDB.DedupeDb(fresh_dir, "videohashes.sqlite")
+    fresh.init_connection()
+    fresh.create_tables()
+    for file_hash, packed in ((old_file, bytes(32)), (new_file, bytes(32) + bytes([255]) * 32)):
+        add_hashed(fresh, file_hash, packed)
+    fresh.commit()
+    try:
+        fresh_pairs = []
+        full = exact_search(
+            fresh,
+            submit,
+            90,
+            submission_enabled=False,
+            persist_progress=True,
+            record_pair=lambda left, right, score: fresh_pairs.append((left, right, score)),
+        )
+        assert full["complete"]
+        assert fresh_pairs == incremental_pairs
+    finally:
+        fresh.close()
+
+    repeated = exact_search(database, submit, 90, submission_enabled=False, persist_progress=True)
+    assert repeated["complete"] and repeated["completed_query_collections"] == 0
+
+
+def test_frame_search_state_v2_migration_preserves_completed_coverage(tmp_path):
+    state_path = tmp_path / "legacy-frame-search-state.sqlite"
+    old_hash = "a" * 64
+    old_digest = b"old packed-hash digest"
+    new_hash = "b" * 64
+    new_digest = b"new packed-hash digest"
+    with closing(sqlite3.connect(state_path)) as connection:
+        connection.executescript("""
+            CREATE TABLE metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+            CREATE TABLE inventory(file_hash TEXT PRIMARY KEY,digest BLOB NOT NULL);
+            CREATE TABLE completed(context TEXT,file_hash TEXT,digest BLOB,min_score INTEGER,
+                                   PRIMARY KEY(context,file_hash));
+            CREATE TABLE submitted(context TEXT,hash_a TEXT,hash_b TEXT,digest_a BLOB,digest_b BLOB,
+                                   PRIMARY KEY(context,hash_a,hash_b));
+            CREATE TABLE pending(context TEXT,hash_a TEXT,hash_b TEXT,digest_a BLOB,digest_b BLOB,
+                                 score_a_to_b REAL,score_b_to_a REAL,
+                                 PRIMARY KEY(context,hash_a,hash_b));
+            INSERT INTO metadata VALUES ('version','2');
+            INSERT INTO metadata VALUES ('algorithm','exact_hamming_lt31_directional_score_v1');
+        """)
+        connection.execute("INSERT INTO inventory VALUES (?,?)", (old_hash, old_digest))
+        connection.execute("INSERT INTO completed VALUES (?,?,?,?)", ("test-client", old_hash, old_digest, 50))
+        connection.commit()
+
+    with closing(FrameSearchState(state_path)) as state:
+        assert state.completion_generations("test-client", 50) == {old_hash: 1}
+        assert state.prepare({old_hash: old_digest, new_hash: new_digest})
+        assert state.inventory_generation == 2
+        assert state.completion_generations("test-client", 50) == {old_hash: 1}
+        assert state.changes_after(1, {old_hash: old_digest, new_hash: new_digest}) == {new_hash: 2}
 
 
 def test_pending_submission_failure_can_be_retried(database):

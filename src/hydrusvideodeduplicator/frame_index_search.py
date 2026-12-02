@@ -269,10 +269,16 @@ def _run_frame_index(database: Path, *, threshold=50.0, query_hashes=None,
         if not progress_batch:
             return
         batch_count = len(progress_batch)
-        batch_file_count = sum(map(len, progress_batch))
+        batch_file_count = sum(len(file_hashes) for _, file_hashes in progress_batch)
         with diagnostics.operation('exact_query_commit', collections=batch_count,
                                    files=batch_file_count) if diagnostics is not None else nullcontext():
-            state.finish_queries(context, progress_batch, digests, cutoff)
+            full_queries = [file_hashes for mode, file_hashes in progress_batch if mode == 'full']
+            incremental_queries = [file_hashes for mode, file_hashes in progress_batch if mode == 'incremental']
+            if full_queries:
+                state.finish_queries(context, full_queries, digests, cutoff)
+            if incremental_queries:
+                state.finish_incremental_queries(context, incremental_queries, digests, cutoff,
+                                                 state.inventory_generation)
         progress_batch.clear()
         progress_batch_started = time.perf_counter()
         report['progress_batches_committed'] += 1
@@ -299,7 +305,13 @@ def _run_frame_index(database: Path, *, threshold=50.0, query_hashes=None,
                           total_query_collections=len(query_groups),
                           selected_query_sha256=sorted(selected) if selected is not None else None)
             digests = {}
-            pending_files = None
+            full_query_files = set(files) if selected is None else selected
+            incremental_query_files = set()
+            completed_generations = {}
+            changed_candidate_generations = {}
+            full_query_groups = query_groups
+            incremental_query_groups = []
+            delta_candidate_groups = []
             pending_to_replay = []
             if track_state:
                 # Bind coverage to file membership and exact packed bytes, not SQL IDs or tree layout.
@@ -312,7 +324,14 @@ def _run_frame_index(database: Path, *, threshold=50.0, query_hashes=None,
                         if diagnostics is not None: diagnostics.progress(collections_fingerprinted=fingerprint_count)
                 report['fingerprint_seconds'] = time.perf_counter()-fingerprint_started
                 state = FrameSearchState(state_path_for(database))
-                report['coverage_invalidated'] = state.prepare(digests)
+                completed_before_inventory_update = state.completion_generations(context, cutoff)
+                state.prepare(digests)
+                reset_query_files = set(state.last_replaced_files) & set(completed_before_inventory_update)
+                report['inventory_expanded'] = bool(state.last_added_files)
+                report['coverage_invalidated'] = bool(reset_query_files)
+                report['coverage_reset_query_files'] = len(reset_query_files)
+                report['coverage_preserved_query_files'] = len(set(completed_before_inventory_update)-reset_query_files)
+                report['inventory_generation'] = state.inventory_generation
                 pending_to_replay = state.pending_pairs(context, cutoff)
                 if submission_enabled:
                     for hash_a, hash_b, score_a_to_b, score_b_to_a in pending_to_replay:
@@ -328,38 +347,51 @@ def _run_frame_index(database: Path, *, threshold=50.0, query_hashes=None,
                         report['submitted_pairs'] += 1
                 else:
                     report['pending_pairs'] = len(pending_to_replay)
-                completed = state.completed_at(context, cutoff)
-                requested = set(files) if selected is None else selected
-                pending_files = requested-completed
-                query_groups = [group for group in query_groups if pending_files.intersection(aliases[group])]
-                report['previously_completed_query_files'] = len(requested & completed)
-                report['pending_query_files'] = len(pending_files)
-                report['total_query_collections'] = len(query_groups)
+                completed_generations = state.completion_generations(context, cutoff)
+                completed = set(completed_generations)
+                full_query_files = full_query_files-completed
+                incremental_query_files = {
+                    file_hash for file_hash in (set(files) if selected is None else selected)
+                    if file_hash in completed_generations
+                    and completed_generations[file_hash] < state.inventory_generation
+                }
+                if incremental_query_files:
+                    first_generation = min(completed_generations[file_hash]
+                                           for file_hash in incremental_query_files)
+                    changed_candidate_generations = state.changes_after(first_generation, digests)
+                    incremental_query_files = {
+                        file_hash for file_hash in incremental_query_files
+                        if any(generation > completed_generations[file_hash]
+                               for generation in changed_candidate_generations.values())
+                    }
+                full_query_groups = [group for group in groups
+                                     if full_query_files.intersection(aliases[group])
+                                     and (selected is None or selected.intersection(aliases[group]))]
+                incremental_query_groups = [group for group in groups
+                                            if incremental_query_files.intersection(aliases[group])]
+                changed_candidate_files = set(changed_candidate_generations)
+                delta_candidate_groups = [group for group in groups
+                                          if changed_candidate_files.intersection(aliases[group])]
+                report['previously_completed_query_files'] = len(completed & (set(files) if selected is None else selected))
+                report['pending_query_files'] = len(full_query_files)
+                report['incremental_query_files'] = len(incremental_query_files)
+                report['incremental_candidate_files'] = len(changed_candidate_files)
+                report['full_query_collections'] = len(full_query_groups)
+                report['incremental_query_collections'] = len(incremental_query_groups)
+                report['total_query_collections'] = len(full_query_groups) + len(incremental_query_groups)
                 report['state_database'] = str(state_path_for(database))
-            hash_progress = HashProgress(sum(lengths[group]//32 for group in query_groups))
+            else:
+                full_query_files = set(files) if selected is None else selected
+                full_query_groups = query_groups
+            query_group_work = [(group, 'full') for group in full_query_groups]
+            query_group_work.extend((group, 'incremental') for group in incremental_query_groups)
+            hash_progress = HashProgress(sum(lengths[group]//32 for group, _ in query_group_work))
             report.update(hash_progress.snapshot())
             tqdm.write(f'Exact frame-index search: up to {workers} worker(s); pending query hashes: {hash_progress.total:,}')
-            index = vpdq.ExactFrameIndex() if query_groups else None
-            build_started = time.perf_counter()
             report['index_add_seconds'] = report['index_seal_seconds'] = 0.0
-            if index is not None:
-                add_started = time.perf_counter()
-                with diagnostics.operation('frame_index_add',total_collections=len(groups)) if diagnostics is not None else nullcontext():
-                    for native_id, group in enumerate(tqdm(groups, desc='Building frame index', unit='collection')):
-                        if should_skip is not None and should_skip(): raise KeyboardInterrupt
-                        index.add(native_id, packed_hashes(connection, group, queue_keys))
-                        if diagnostics is not None: diagnostics.progress(collections_added=native_id+1)
-                report['index_add_seconds'] = time.perf_counter()-add_started
-                tqdm.write('Sealing frame index...')
-                seal_started = time.perf_counter()
-                with diagnostics.operation('frame_index_seal') if diagnostics is not None else nullcontext():
-                    index.seal()
-                report['index_seal_seconds'] = time.perf_counter()-seal_started
-            report['build_seconds'] = time.perf_counter()-build_started
-            report['native_stats'] = list(index.stats()) if index is not None else None
-            if diagnostics is not None:
-                diagnostics.emit('frame_index_built', **{key: report[key] for key in
-                                 ('cached_files','indexed_collections','indexed_frame_hashes','build_seconds')})
+            report['build_seconds'] = 0.0
+            full_storage = delta_storage = None
+            full_stats = delta_stats = None
             pair_store_path = directory / '.pair-store.sqlite'
             pair_store = sqlite3.connect(pair_store_path)
             pair_store.executescript('''
@@ -385,81 +417,141 @@ def _run_frame_index(database: Path, *, threshold=50.0, query_hashes=None,
                 report['unique_pairs'] = pair_store.execute('SELECT COUNT(*) FROM pairs').fetchone()[0]
                 if state is not None:
                     progress_batch_started = time.perf_counter()
-                for ordinal, group in enumerate(tqdm(query_groups, desc='Searching frame index', unit='collection'), 1):
-                    if should_skip is not None and should_skip(): raise KeyboardInterrupt
-                    if progress is not None: progress(ordinal-1,len(query_groups))
-                    query = packed_hashes(connection, group, queue_keys)
-                    query_files = [value for value in aliases[group]
-                                   if (selected is None or value in selected)
-                                   and (pending_files is None or value in pending_files)]
-                    report['active_query'] = {'ordinal':ordinal,'query_sha256':query_files,'query_frame_hashes':len(query)//32}
-                    query_events.write(json.dumps({'event':'query_start','timestamp_utc':datetime.now(timezone.utc).isoformat(),**report['active_query']})+'\n'); query_events.flush()
-                    lookup_started = time.perf_counter()
-                    with diagnostics.operation('frame_index_query',**report['active_query']) if diagnostics is not None else nullcontext():
-                        result = search_interruptibly(index, query, cutoff, executor, diagnostics=diagnostics,
-                                                       workers=workers, should_skip=should_skip,
-                                                       hash_progress=hash_progress, hash_bar=hash_bar)
-                    index_seconds = time.perf_counter()-lookup_started
-                    _, total, done, checks, visits = index.progress()
-                    query_record = {'workers': workers, 'hamming_checks': checks, 'posting_visits': visits, 'ordinal': ordinal, 'query_sha256': query_files, 'query_frame_hashes': len(query)//32,
-                                    'index_seconds': index_seconds, 'returned_collections': len(result)}
-                    for native_id, score in result:
-                        if native_id < 0 or native_id >= len(groups) or not cutoff <= score <= 100:
-                            raise FrameIndexError('Native index returned an invalid collection or score.')
-                        for file_a in query_files:
-                            for file_b in aliases[groups[native_id]]:
-                                if file_a == file_b:
-                                    continue
-                                if should_skip is not None and should_skip(): raise KeyboardInterrupt
-                                new_direction, new_pair = record_pair_result(pair_store, matches, file_a, file_b, score)
-                                if new_direction and record_pair is not None:
-                                    record_pair(file_a, file_b, score)
-                                if state is not None and not submission_enabled and not state.already_submitted(context, file_a, file_b, digests):
-                                    state.record_pending(context, file_a, file_b, digests, score)
-                                if not new_pair:
-                                    continue
-                                report['unique_pairs'] += 1
-                                if state is not None:
-                                    if state.already_submitted(context, file_a, file_b, digests):
-                                        report['ledger_skips'] += 1
-                                        continue
-                                    if submission_enabled:
-                                        scope = diagnostics.operation('hydrus_report', file_a=file_a, file_b=file_b) if diagnostics is not None else nullcontext()
-                                        with scope:
-                                            submit_pair(file_a, file_b)
-                                        # Only acknowledged API calls enter the persistent ledger.
-                                        with diagnostics.operation('exact_submission_commit') if diagnostics is not None else nullcontext():
-                                            state.acknowledge(context, file_a, file_b, digests)
-                                        report['submitted_pairs'] += 1
-                                    else:
-                                        report['pending_pairs'] = report.get('pending_pairs', 0) + 1
 
-                    matches.flush()
-                    pair_store.commit()
-                    query_record['total_seconds'] = time.perf_counter()-lookup_started
-                    queries.write(json.dumps(query_record)+'\n')
-                    queries.flush()
-                    query_events.write(json.dumps({'event':'query_complete','timestamp_utc':datetime.now(timezone.utc).isoformat(),**query_record})+'\n'); query_events.flush()
-                    report['active_query'] = None
-                    report['completed_query_collections'] += 1
-                    if state is not None:
-                        progress_batch.append(query_files)
-                        interval_due = (batch_interval_seconds is not None
-                                        and time.perf_counter()-progress_batch_started >= batch_interval_seconds)
-                        if len(progress_batch) >= progress_batch_size or interval_due:
-                            commit_progress_batch()
-                    hash_progress.finish(len(query)//32, index_seconds)
-                    snapshot = hash_progress.snapshot()
-                    hash_bar.update(max(0, snapshot['observed_query_frame_hashes']-hash_bar.n))
-                    report.update(snapshot)
-                    if progress is not None: progress(ordinal,len(query_groups))
+                def build_index(index_groups, role):
+                    if not index_groups:
+                        return None
+                    built = vpdq.ExactFrameIndex()
+                    started_build = time.perf_counter()
+                    add_started = time.perf_counter()
+                    with diagnostics.operation('frame_index_add', role=role, total_collections=len(index_groups)) if diagnostics is not None else nullcontext():
+                        for native_id, group in enumerate(tqdm(index_groups, desc=f'Building {role} frame index', unit='collection')):
+                            if should_skip is not None and should_skip(): raise KeyboardInterrupt
+                            built.add(native_id, packed_hashes(connection, group, queue_keys))
+                            if diagnostics is not None: diagnostics.progress(collections_added=native_id+1)
+                    report['index_add_seconds'] += time.perf_counter()-add_started
+                    seal_started = time.perf_counter()
+                    with diagnostics.operation('frame_index_seal', role=role) if diagnostics is not None else nullcontext():
+                        built.seal()
+                    report['index_seal_seconds'] += time.perf_counter()-seal_started
+                    report['build_seconds'] += time.perf_counter()-started_build
                     if diagnostics is not None:
-                        diagnostics.emit('frame_index_query_complete', **query_record)
+                        diagnostics.emit('frame_index_built', role=role, collections=len(index_groups),
+                                         build_seconds=time.perf_counter()-started_build)
+                    return built
+
+                total_query_jobs = len(full_query_groups) + len(incremental_query_groups)
+                query_ordinal = 0
+
+                def search_pass(search_index, index_groups, search_groups, mode):
+                    nonlocal query_ordinal
+                    if search_index is None:
+                        return
+                    query_files_set = full_query_files if mode == 'full' else incremental_query_files
+                    mode_label = 'full_corpus' if mode == 'full' else 'incremental_new_candidates'
+                    for group in tqdm(search_groups, desc=f'Searching {mode_label}', unit='collection'):
+                        if should_skip is not None and should_skip(): raise KeyboardInterrupt
+                        query_ordinal += 1
+                        if progress is not None: progress(query_ordinal-1,total_query_jobs)
+                        query = packed_hashes(connection, group, queue_keys)
+                        query_files = [value for value in aliases[group]
+                                       if value in query_files_set and (selected is None or value in selected)]
+                        query_generations = {value: completed_generations.get(value, 0) for value in query_files}
+                        query_fields = {'ordinal':query_ordinal,'query_sha256':query_files,
+                                        'query_frame_hashes':len(query)//32,'search_mode':mode_label}
+                        report['active_query'] = query_fields
+                        query_events.write(json.dumps({'event':'query_start','timestamp_utc':datetime.now(timezone.utc).isoformat(),**query_fields})+'\n')
+                        query_events.flush()
+                        lookup_started = time.perf_counter()
+                        with diagnostics.operation('frame_index_query',**query_fields) if diagnostics is not None else nullcontext():
+                            result = search_interruptibly(search_index, query, cutoff, executor, diagnostics=diagnostics,
+                                                          workers=workers, should_skip=should_skip,
+                                                          hash_progress=hash_progress, hash_bar=hash_bar)
+                        index_seconds = time.perf_counter()-lookup_started
+                        _, _, _, checks, visits = search_index.progress()
+                        query_record = {'workers':workers,'hamming_checks':checks,'posting_visits':visits,
+                                        **query_fields,'index_seconds':index_seconds,'returned_collections':len(result)}
+                        for native_id, score in result:
+                            if native_id < 0 or native_id >= len(index_groups) or not cutoff <= score <= 100:
+                                raise FrameIndexError('Native index returned an invalid collection or score.')
+                            candidate_group = index_groups[native_id]
+                            for file_a in query_files:
+                                for file_b in aliases[candidate_group]:
+                                    if file_a == file_b:
+                                        continue
+                                    if mode == 'incremental':
+                                        candidate_generation = changed_candidate_generations.get(file_b)
+                                        if candidate_generation is None or candidate_generation <= query_generations[file_a]:
+                                            continue
+                                    if should_skip is not None and should_skip(): raise KeyboardInterrupt
+                                    new_direction, new_pair = record_pair_result(pair_store, matches, file_a, file_b, score)
+                                    if new_direction and record_pair is not None:
+                                        record_pair(file_a, file_b, score)
+                                    if state is not None and not submission_enabled and not state.already_submitted(context, file_a, file_b, digests):
+                                        state.record_pending(context, file_a, file_b, digests, score)
+                                    if not new_pair:
+                                        continue
+                                    report['unique_pairs'] += 1
+                                    if state is not None:
+                                        if state.already_submitted(context, file_a, file_b, digests):
+                                            report['ledger_skips'] += 1
+                                            continue
+                                        if submission_enabled:
+                                            scope = diagnostics.operation('hydrus_report', file_a=file_a, file_b=file_b) if diagnostics is not None else nullcontext()
+                                            with scope:
+                                                submit_pair(file_a, file_b)
+                                            with diagnostics.operation('exact_submission_commit') if diagnostics is not None else nullcontext():
+                                                state.acknowledge(context, file_a, file_b, digests)
+                                            report['submitted_pairs'] += 1
+                                        else:
+                                            report['pending_pairs'] = report.get('pending_pairs', 0) + 1
+                        matches.flush()
+                        pair_store.commit()
+                        query_record['total_seconds'] = time.perf_counter()-lookup_started
+                        queries.write(json.dumps(query_record)+'\n')
+                        queries.flush()
+                        query_events.write(json.dumps({'event':'query_complete','timestamp_utc':datetime.now(timezone.utc).isoformat(),**query_record})+'\n')
+                        query_events.flush()
+                        report['active_query'] = None
+                        report['completed_query_collections'] += 1
+                        if state is not None:
+                            progress_batch.append((mode, query_files))
+                            interval_due = (batch_interval_seconds is not None
+                                            and time.perf_counter()-progress_batch_started >= batch_interval_seconds)
+                            if len(progress_batch) >= progress_batch_size or interval_due:
+                                commit_progress_batch()
+                        hash_progress.finish(len(query)//32,index_seconds)
+                        snapshot = hash_progress.snapshot()
+                        hash_bar.update(max(0,snapshot['observed_query_frame_hashes']-hash_bar.n))
+                        report.update(snapshot)
+                        if progress is not None: progress(query_ordinal,total_query_jobs)
+                        if diagnostics is not None: diagnostics.emit('frame_index_query_complete',**query_record)
+
+                full_index = build_index(groups, 'full_corpus') if full_query_groups else None
+                if full_index is not None:
+                    full_stats = list(full_index.stats())
+                    search_pass(full_index, groups, full_query_groups, 'full')
+                    if hasattr(full_index, 'storage_stats'):
+                        full_storage = full_index.storage_stats()
+                    del full_index
+                delta_index = build_index(delta_candidate_groups, 'new_candidates') if incremental_query_groups and delta_candidate_groups else None
+                if delta_index is not None:
+                    delta_stats = list(delta_index.stats())
+                    search_pass(delta_index, delta_candidate_groups, incremental_query_groups, 'incremental')
+                    if hasattr(delta_index, 'storage_stats'):
+                        delta_storage = delta_index.storage_stats()
+                    del delta_index
+                if state is not None:
+                    commit_progress_batch()
+                    report['inventory_changes_pruned'] = state.prune_inventory_changes()
+                report['native_stats'] = full_stats if full_stats is not None else delta_stats
+                report['incremental_native_stats'] = delta_stats
+                if full_storage is not None and delta_storage is not None:
+                    report['final_storage'] = {'full_index':full_storage,'incremental_candidate_index':delta_storage}
                 else:
-                    if state is not None:
-                        commit_progress_batch()
-                    report['status'] = 'complete'
-                    report['complete'] = True
+                    report['final_storage'] = full_storage if full_storage is not None else delta_storage
+                report['status'] = 'complete'
+                report['complete'] = True
     except KeyboardInterrupt:
         report['status'] = 'interrupted'
     except Exception as error:
