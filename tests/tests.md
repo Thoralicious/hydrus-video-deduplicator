@@ -18,6 +18,8 @@ To run tests:
 hatch run test:all
 ```
 
+This command runs all native, unit, and acceptance test modules. Hatch installs the optional GUI dependencies so the offscreen GUI checks run in CI as well. The media and VCR tests require the pinned `testdb` submodule; the acceptance replay never contacts a live Hydrus instance or rewrites that submodule.
+
 To run only specific tests, e.g., vcr:
 
 ```sh

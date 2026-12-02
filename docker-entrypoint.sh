@@ -14,11 +14,6 @@ if [[ -n "${DEDUP_DATABASE_DIR:-}" ]]; then command+=(--dedup-database-dir "$DED
 if [[ "${SKIP_HASHING:-false}" == "true" ]]; then
     command+=(--skip hash)
 fi
-if [[ "${CLEAR_SEARCH_TREE:-false}" == "true" ]]; then
-    command+=(--clear-search-tree)
-else
-    command+=(--no-clear-search-tree)
-fi
 if [[ "${CLEAR_SEARCH_CACHE:-false}" == "true" ]]; then
     command+=(--clear-search-cache)
 else

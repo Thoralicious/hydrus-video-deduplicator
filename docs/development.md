@@ -1,14 +1,14 @@
 # Development
 
-## Next major priority: CI repair
+## CI repair status
 
-After VP-tree removal is complete, fix the repository-wide CI failures before starting other major work:
+The [failing workflow](https://github.com/Thoralicious/hydrus-video-deduplicator/actions/runs/46825127925) tested `main` commit `bf88623`. Its Windows acceptance test lacked a recorded `/get_files/file_metadata` response, and its lint job reported 100 violations before the formatter step could run.
 
-- Resolve Ruff lint and formatter failures across `src` and `tests` using the same commands as CI.
-- Update the VCR acceptance coverage for metadata requests introduced by HTTP prefetch and the EFI workflow.
-- Run the complete test command with the media/VCR fixtures, then verify the Python 3.12–3.14 matrix on Windows, Linux, and macOS. Cancelled matrix jobs still need completed runs.
+Repository-wide lint and formatting are repaired. The offline acceptance replay now covers prefetch metadata, HTTP downloads, EFI submissions, and resuming without repeated submissions. The Docker entrypoint also stops passing the removed search-tree option.
 
-The [failing workflow](https://github.com/Thoralicious/hydrus-video-deduplicator/actions/runs/46825127925) tested `main` commit `bf88623`. Its Windows acceptance test lacked a recorded `/get_files/file_metadata` response, and its lint job reported 100 violations before the formatter step could run. The VP-tree removal branch also needs repository-wide lint and formatting cleanup. Passing focused tests does not establish that this workflow passes.
+Local verification uses CI's Hatch commands. Fresh Windows environments for Python 3.12, 3.13, and 3.14 each passed all 210 active tests, with two pre-existing skips. Both `hatch run lint:lint` and `hatch run lint:format` pass. `test:all` includes every native, unit, and acceptance test module, and the Hatch test environment installs the GUI dependencies.
+
+The full GitHub Actions matrix still needs remote verification, including Linux and macOS. Unit-test matrix fail-fast is disabled so one failure will not cancel the remaining platforms. Local results do not establish that all hosted runners pass.
 
 ## Setup
 

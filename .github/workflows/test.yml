@@ -37,6 +37,7 @@ jobs:
   unittest:
     name: Unit Test
     strategy:
+      fail-fast: false
       matrix:
         python-version: ['3.12', '3.13', '3.14']
         os: ['ubuntu-latest', 'windows-2025', 'macos-26']
